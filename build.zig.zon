@@ -1,0 +1,17 @@
+.{
+    .name = .halo,
+    .version = "0.1.0",
+    .fingerprint = 0x8286f9858acded20,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zigai = .{
+            .url = "git+https://github.com/pandacover/zigai-sdk#c9679ce23c0fed800ff8b847293e460fd5a47e09",
+            .hash = "zigai-0.1.0-_iNZ75huEwAoS7L5Ma4X8gQHpjqLmsbJ7rUg71RAg9yy",
+        },
+        .gooey = .{
+            .url = "git+https://github.com/duanebester/gooey#a585b31ae92677175aa3da8c2df68adb585e658e",
+            .hash = "gooey-0.6.8-uPBZ7hlSUwDShqO0UwcPyeEWmteR97zsb3TxZBVS2Jxv",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE" },
+}
