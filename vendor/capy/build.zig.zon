@@ -1,8 +1,0 @@
-.{
-    .name = .capy,
-    .fingerprint = 0x4724968847bbbb92,
-    .version = "0.4.1",
-    .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
-    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "LICENSE", "README.md" },
-}

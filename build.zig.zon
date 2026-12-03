@@ -4,11 +4,10 @@
     .fingerprint = 0x8286f9858acded20,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .capy = .{ .path = "vendor/capy" },
         .zigai = .{
             .url = "https://github.com/pandacover/zigai-sdk/archive/c9679ce23c0fed800ff8b847293e460fd5a47e09.tar.gz",
             .hash = "zigai-0.1.0-_iNZ75huEwAoS7L5Ma4X8gQHpjqLmsbJ7rUg71RAg9yy",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "README.md", "LICENSE" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE" },
 }
