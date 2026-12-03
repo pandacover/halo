@@ -301,7 +301,8 @@ var main_io: ?std.Io = null;
 
 /// One HTTP client for every reply, so replies reuse an open connection
 /// instead of paying for a new secure handshake each time. `std.http.Client`
-/// opens connections in a thread-safe way; each request is its own.
+/// opens connections in a thread-safe way; each request is its own. It lives
+/// until the process exits, because a reply job may still be using it then.
 var http: zigai.transport.StdTransport = undefined;
 var http_ready = false;
 
@@ -598,11 +599,6 @@ pub const State = struct {
         thread_count = 1;
         self.applyTheme(effects);
         self.warm(effects);
-    }
-
-    pub fn onDeinit(_: *State) void {
-        if (http_ready) http.deinit();
-        http_ready = false;
     }
 
     fn loadAccount(self: *State, io: std.Io) void {
@@ -1005,7 +1001,6 @@ pub const App = gooey.App(State, render, .{
     .limits = limits,
     .theme = &start_theme,
     .jobs = &.{ Reply, SignIn, Warm, KeyCheck },
-    .on_deinit = State.onDeinit,
     .on_init = State.onInit,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
         .{ .keys = "enter", .action = ui.action(Send), .key_context = gooey.keymaps.context_area },
@@ -1279,13 +1274,16 @@ const ChatView = struct {
             .height = .{ .grow = 1 },
             .alignment = .{ .cross = .center },
         } }, .{
-            ui.box(.{ .key = .{ .name = "transcript" }, .style = .{
-                .width = .{ .grow = 1 },
-                .height = .{ .grow = 1 },
-                .alignment = .{ .cross = .center },
-                // An empty thread does not scroll, so no stray scrollbar shows.
-                .scroll = if (empty) null else .{ .y = true, .anchor = .end },
-            } }, .{
+            ui.box(.{
+                .key = .{ .name = "transcript" },
+                .style = .{
+                    .width = .{ .grow = 1 },
+                    .height = .{ .grow = 1 },
+                    .alignment = .{ .cross = .center },
+                    // An empty thread does not scroll, so no stray scrollbar shows.
+                    .scroll = if (empty) null else .{ .y = true, .anchor = .end },
+                },
+            }, .{
                 ui.box(.{ .style = .{
                     .width = .{ .grow = 1 },
                     .width_max = chat_width_max,
