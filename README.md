@@ -4,10 +4,12 @@ A small desktop AI chat app written in Zig. The UI uses [Gooey](https://github.c
 
 ## Features
 
-- One window with the conversation, an input box and a Send button.
-- Press Enter or click Send to send.
-- Replies stream in as they arrive, and the view follows the newest text.
-- The whole conversation is sent each time, so the model remembers earlier messages.
+- Sidebar with threads, thread search, a new thread button and a profile pill that opens Settings.
+- Your messages sit in a bubble on the right; replies are plain text.
+- The composer grows with each line. Enter sends, Shift+Enter adds a line, and the stop icon cancels a reply.
+- A model and effort selector sits under the composer. Effort is sent only to o-series models.
+- Light and Dark themes, three font sizes, and a sidebar toggle in Settings.
+- Sign in with ChatGPT to use your ChatGPT plan, or paste an OpenAI API key.
 
 ## Requirements
 
@@ -17,12 +19,14 @@ A small desktop AI chat app written in Zig. The UI uses [Gooey](https://github.c
 ## Run
 
 ```sh
-export OPENAI_API_KEY=sk-...        # PowerShell: $env:OPENAI_API_KEY = "sk-..."
 zig build run
 ```
 
-Optional settings:
+Open Settings from the profile pill and choose **Sign in with ChatGPT**, or paste an API key. OpenAI allows ChatGPT sign-in for personal and open-source apps. Sign-in files live in `~/Library/Application Support/Halo` (macOS) or `%APPDATA%\Halo` (Windows).
 
-- `HALO_MODEL` picks the model (default `gpt-4o-mini`).
-- `OPENAI_BASE_URL` points at any OpenAI-compatible server.
+Optional environment variables:
+
+- `OPENAI_API_KEY` sets the API key at startup.
+- `HALO_MODEL` picks the starting model by id, such as `gpt-4.1`.
+- `OPENAI_BASE_URL` points API key requests at any OpenAI-compatible server.
 - On Windows, `zig build run -Dwindows-renderer=dx11` uses Direct3D 11 instead of Vulkan.
