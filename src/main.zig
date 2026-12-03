@@ -901,7 +901,7 @@ fn sidebar(cx: *Cx) void {
                 },
             }),
             ui.box(.{ .style = .{ .padding = .{ .left = 10, .top = 8, .bottom = 2 } } }, .{
-                ui.text("Today", .{ .size = 12, .color = rgba(palette.muted), .weight = .medium }),
+                ui.text("Today", .{ .size = 12, .color = rgba(palette.muted), .weight = .semibold }),
             }),
             ui.box(.{ .key = .{ .name = "threads" }, .style = .{
                 .width = .{ .grow = 1 },
@@ -968,7 +968,6 @@ const ThreadRow = struct {
                 .size = 14,
                 .color = rgba(if (self.active) palette.text else palette.secondary),
                 .overflow = .ellipsis,
-                .line_count_max = 1,
             }),
         }));
     }
@@ -1006,7 +1005,7 @@ const ProfilePill = struct {
                 ui.text(initialOf(name), .{ .size = 13, .weight = .semibold, .color = rgba(palette.bg) }),
             }),
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 2 } }, .{
-                ui.text(name, .{ .size = 13, .weight = .medium, .color = rgba(palette.text), .overflow = .ellipsis, .line_count_max = 1 }),
+                ui.text(name, .{ .size = 13, .weight = .semibold, .color = rgba(palette.text), .overflow = .ellipsis }),
                 ui.text("Settings", .{ .size = 12, .color = rgba(palette.muted) }),
             }),
         }));
@@ -1041,7 +1040,8 @@ const ChatView = struct {
                 .width = .{ .grow = 1 },
                 .height = .{ .grow = 1 },
                 .alignment = .{ .cross = .center },
-                .scroll = .{ .y = true, .anchor = .end },
+                // An empty thread does not scroll, so no stray scrollbar shows.
+                .scroll = if (empty) null else .{ .y = true, .anchor = .end },
             } }, .{
                 ui.box(.{ .style = .{
                     .width = .{ .grow = 1 },
@@ -1075,7 +1075,7 @@ const Transcript = struct {
         const conversation = &threads[s.active].conversation;
         if (conversation.count == 0) {
             const prompt = if (s.canSend()) "How can I help?" else "Sign in with ChatGPT or add an API key in Settings.";
-            cx.render(ui.text(prompt, .{ .size = 22, .weight = .medium, .color = rgba(palette.secondary) }));
+            cx.render(ui.text(prompt, .{ .size = 22, .weight = .semibold, .color = rgba(palette.secondary) }));
             return;
         }
         for (conversation.entries[0..conversation.count], 0..) |entry, index| {
@@ -1203,7 +1203,7 @@ const ModelSelector = struct {
             },
             .a11y = .{ .role = .button, .label = "Model and effort", .expanded = s.selector_open, .has_popup = true },
         }, .{
-            ui.text(models[s.model].name, .{ .size = 13, .weight = .medium, .color = rgba(palette.secondary) }),
+            ui.text(models[s.model].name, .{ .size = 13, .weight = .semibold, .color = rgba(palette.secondary) }),
             ui.text(efforts[s.effort].name, .{ .size = 13, .color = rgba(palette.muted) }),
             iconBox(&icon_chevron, 14),
             if (s.selector_open) SelectorPopover{} else null,
@@ -1260,7 +1260,7 @@ const PaneTitle = struct {
 
     pub fn render(self: PaneTitle, cx: *Cx) void {
         cx.render(ui.box(.{ .style = .{ .padding = .symmetric(10, 6) } }, .{
-            ui.text(self.title, .{ .size = 12, .weight = .medium, .color = rgba(palette.muted) }),
+            ui.text(self.title, .{ .size = 12, .weight = .semibold, .color = rgba(palette.muted) }),
         }));
     }
 };
@@ -1448,7 +1448,7 @@ fn note(text: []const u8) ui.Text.Element {
 }
 
 fn heading(text: []const u8) ui.Text.Element {
-    return ui.text(text, .{ .size = 14, .weight = .medium, .color = rgba(palette.text) });
+    return ui.text(text, .{ .size = 14, .weight = .semibold, .color = rgba(palette.text) });
 }
 
 const GeneralPage = struct {
