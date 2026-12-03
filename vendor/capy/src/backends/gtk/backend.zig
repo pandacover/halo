@@ -5,7 +5,7 @@ const common = @import("common.zig");
 // const c = @cImport({
 // @cInclude("gtk/gtk.h");
 // });
-const c = @import("gtk.zig");
+const c = @import("gtk_c");
 
 pub const EventFunctions = shared.EventFunctions(@This());
 

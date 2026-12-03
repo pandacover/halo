@@ -1,6 +1,6 @@
 const std = @import("std");
 const lib = @import("../../capy.zig");
-const c = @import("gtk.zig");
+const c = @import("gtk_c");
 const Monitor = @This();
 
 var monitor_list: ?[]Monitor = null;

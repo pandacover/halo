@@ -1,7 +1,7 @@
 //! Stub.
 
 const std = @import("std");
-const c = @import("gtk.zig");
+const c = @import("gtk_c");
 const lib = @import("../../capy.zig");
 const common = @import("common.zig");
 
