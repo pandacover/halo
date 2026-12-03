@@ -205,10 +205,53 @@ const Conversation = struct {
     }
 };
 
+const draft_bytes_max = 16 * 1024;
+
 const Thread = struct {
     conversation: Conversation = .{},
     title_bytes: [title_bytes_max]u8 = undefined,
     title_len: u8 = 0,
+
+    /// The reply streaming into this thread. Each thread has its own.
+    reply: ?gooey.JobId = null,
+    /// Stop was pressed: the UI is idle again and late words are ignored.
+    stopping: bool = false,
+    /// When the reply started, set on the first frame that shows it.
+    started_ns: u64 = 0,
+    /// How many bytes of the last reply are on screen, for smooth reveal.
+    revealed: u32 = 0,
+    /// The last message was not answered. Shown under it with Retry.
+    failed: bool = false,
+    error_bytes: [120]u8 = undefined,
+    error_len: u8 = 0,
+    /// The unsent composer text, kept while another thread is open.
+    draft_bytes: [draft_bytes_max]u8 = undefined,
+    draft_len: u32 = 0,
+
+    fn busy(self: *const Thread) bool {
+        return self.reply != null and !self.stopping;
+    }
+
+    fn errorText(self: *const Thread) []const u8 {
+        return self.error_bytes[0..self.error_len];
+    }
+
+    fn setError(self: *Thread, comptime format: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.error_bytes, format, args) catch self.error_bytes[0..0];
+        self.error_len = @intCast(text.len);
+        self.failed = true;
+    }
+
+    fn draft(self: *const Thread) []const u8 {
+        return self.draft_bytes[0..self.draft_len];
+    }
+
+    fn keepDraft(self: *Thread, value: []const u8) void {
+        var end = @min(value.len, draft_bytes_max);
+        while (end < value.len and end > 0 and (value[end] & 0xc0) == 0x80) end -= 1;
+        @memcpy(self.draft_bytes[0..end], value[0..end]);
+        self.draft_len = @intCast(end);
+    }
 
     fn title(self: *const Thread) []const u8 {
         if (self.title_len == 0) return "New thread";
@@ -256,12 +299,79 @@ var settings: struct {
 
 var main_io: ?std.Io = null;
 
+/// One HTTP client for every reply, so replies reuse an open connection
+/// instead of paying for a new secure handshake each time. `std.http.Client`
+/// opens connections in a thread-safe way; each request is its own.
+var http: zigai.transport.StdTransport = undefined;
+var http_ready = false;
+
+fn baseUrl(chatgpt: bool) []const u8 {
+    if (chatgpt) return zigai.Client.default_base_url;
+    return settings.base_url.get() orelse zigai.Client.default_base_url;
+}
+
 fn openDataDir(io: std.Io) !std.Io.Dir {
     const path = settings.data_path.get() orelse return error.NoDataDir;
     return std.Io.Dir.cwd().createDirPathOpen(io, path, .{});
 }
 
 // ---------------------------------------------------------------- jobs
+
+const KeyCopy = struct {
+    bytes: [512]u8 = undefined,
+    len: u16 = 0,
+
+    fn of(value: ?[]const u8) KeyCopy {
+        var copy: KeyCopy = .{};
+        const v = value orelse return copy;
+        const n = @min(v.len, copy.bytes.len);
+        @memcpy(copy.bytes[0..n], v[0..n]);
+        copy.len = @intCast(n);
+        return copy;
+    }
+
+    fn get(self: *const KeyCopy) ?[]const u8 {
+        if (self.len == 0) return null;
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Opens a connection to the API ahead of the first message, so the first
+/// reply does not wait for the secure handshake.
+pub const Warm = struct {
+    pub const Input = struct { chatgpt: bool };
+    pub const Result = struct { unused: u8 };
+    pub const posts_max: u32 = 1;
+
+    pub fn run(input: *const Input, _: *gooey.Job(Result)) !void {
+        if (!http_ready) return;
+        var url_buf: [setting_bytes_max + 16]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "{s}/models", .{baseUrl(input.chatgpt)});
+        const response = try http.transport().send(.{ .method = .GET, .url = url, .headers = &.{} });
+        defer response.close();
+        // Read the short error body so the connection goes back to the pool.
+        const body = response.readAll(std.heap.smp_allocator, 64 * 1024) catch return;
+        std.heap.smp_allocator.free(body);
+    }
+};
+
+/// Checks a newly saved API key in the background by listing models.
+pub const KeyCheck = struct {
+    pub const Input = struct { key: KeyCopy };
+    pub const Result = struct { unused: u8 };
+    pub const posts_max: u32 = 1;
+
+    pub fn run(input: *const Input, job: *gooey.Job(Result)) !void {
+        var client = try zigai.Client.init(std.heap.smp_allocator, job.io(), .{
+            .api_key = input.key.get(),
+            .base_url = settings.base_url.get(),
+            .transport = if (http_ready) http.transport() else null,
+        });
+        defer client.deinit();
+        const list = try client.models().list(.{});
+        list.deinit();
+    }
+};
 
 /// Background job that streams one reply.
 pub const Reply = struct {
@@ -272,6 +382,8 @@ pub const Reply = struct {
         model: u32,
         effort: u32,
         chatgpt: bool,
+        /// A copy, so saving a new key never races a running reply.
+        key: KeyCopy,
     };
     pub const Result = struct {
         len: u16,
@@ -301,9 +413,10 @@ pub const Reply = struct {
         }
 
         var client = try zigai.Client.init(gpa, io, .{
-            .api_key = if (input.chatgpt) null else settings.api_key.get(),
+            .api_key = if (input.chatgpt) null else input.key.get(),
             .api_key_provider = if (session) |*s| s.apiKeyProvider() else null,
             .base_url = if (input.chatgpt) null else settings.base_url.get(),
+            .transport = if (http_ready) http.transport() else null,
         });
         defer client.deinit();
 
@@ -353,11 +466,11 @@ pub const Reply = struct {
 pub const SignIn = struct {
     pub const Input = struct { unused: u8 = 0 };
     pub const Result = struct {
-        kind: enum(u8) { url, email },
+        kind: enum(u8) { url, finishing, email },
         len: u16,
         bytes: [2048]u8,
     };
-    pub const posts_max: u32 = 2;
+    pub const posts_max: u32 = 3;
 
     const Job = gooey.Job(Result);
 
@@ -400,10 +513,11 @@ pub const SignIn = struct {
         var callback = try server.wait(io, &sign_in, .{});
         defer callback.deinit(gpa);
         if (client_id == null) try dir.writeFile(io, .{ .sub_path = client_id_file, .data = callback.client_id });
+        if (!postText(job, .finishing, "")) return error.Canceled;
 
-        var http: zigai.transport.StdTransport = .init(gpa, io);
-        defer http.deinit();
-        var creds = try sign_in.exchange(io, http.transport(), &callback, .{});
+        var transport: zigai.transport.StdTransport = .init(gpa, io);
+        defer transport.deinit();
+        var creds = try sign_in.exchange(io, transport.transport(), &callback, .{});
         defer creds.deinit(gpa);
         try creds.save(gpa, io, dir, creds_file);
         _ = postText(job, .email, creds.email orelse "");
@@ -441,8 +555,6 @@ pub const State = struct {
     key_draft: []const u8 = "",
 
     active: u32 = 0,
-    reply: ?gooey.JobId = null,
-    reply_thread: u32 = 0,
 
     model: u32 = 0,
     effort: u32 = 2,
@@ -456,14 +568,23 @@ pub const State = struct {
 
     auth: Auth = .signed_out,
     sign_in: ?gooey.JobId = null,
+    sign_in_step: SignInStep = .opening,
     sign_in_url: Setting = .{},
+    /// Bound to the read-only link box, so the link can be copied.
+    sign_in_link: []const u8 = "",
     email: Setting = .{},
+
+    key_check: ?gooey.JobId = null,
+    key_state: KeyState = .none,
+    previous_key: Setting = .{},
 
     status_bytes: [160]u8 = undefined,
     status_len: u32 = 0,
 
     pub fn onInit(self: *State, init: gooey.Init, effects: *Effects) void {
         main_io = init.io;
+        http = .init(std.heap.smp_allocator, init.io);
+        http_ready = true;
         if (init.environ.get("OPENAI_API_KEY")) |key| settings.api_key.set(key);
         if (init.environ.get("OPENAI_BASE_URL")) |url| settings.base_url.set(url);
         if (init.environ.get("HALO_MODEL")) |id| {
@@ -476,6 +597,12 @@ pub const State = struct {
         threads[0] = .{};
         thread_count = 1;
         self.applyTheme(effects);
+        self.warm(effects);
+    }
+
+    pub fn onDeinit(_: *State) void {
+        if (http_ready) http.deinit();
+        http_ready = false;
     }
 
     fn loadAccount(self: *State, io: std.Io) void {
@@ -492,91 +619,163 @@ pub const State = struct {
         return self.auth == .signed_in or settings.api_key.len > 0;
     }
 
+    /// Opens a connection in the background so the next reply starts sooner.
+    fn warm(self: *State, effects: *Effects) void {
+        if (!self.canSend()) return;
+        _ = effects.spawn(Warm, &.{ .chatgpt = self.auth == .signed_in }, .{
+            .on_done = effects.handler(State.onWarmDone),
+        }) catch {};
+    }
+
+    pub fn onWarmDone(_: *State) void {}
+
     // ---- threads
 
-    pub fn newThread(self: *State) void {
+    pub fn newThread(self: *State, effects: *Effects) void {
+        focusComposer(effects);
         if (threads[self.active].conversation.count == 0) return;
         if (thread_count == thread_count_max) {
             return self.setStatus("You have reached {d} threads. Restart Halo to clear them.", .{thread_count_max});
         }
         threads[thread_count] = .{};
-        self.active = thread_count;
+        self.switchTo(thread_count);
         thread_count += 1;
-        self.draft = "";
-        self.status_len = 0;
+        self.warm(effects);
     }
 
-    pub fn openThread(self: *State, index: u32) void {
+    pub fn openThread(self: *State, index: u32, effects: *Effects) void {
         std.debug.assert(index < thread_count);
+        self.switchTo(index);
+        focusComposer(effects);
+    }
+
+    /// Keeps the open thread's draft and shows the other thread's.
+    fn switchTo(self: *State, index: u32) void {
+        if (index == self.active) return;
+        threads[self.active].keepDraft(self.draft);
         self.active = index;
+        self.draft = threads[index].draft();
         self.status_len = 0;
     }
 
     // ---- sending
 
     pub fn send(self: *State, effects: *Effects) void {
-        if (self.reply != null) return;
+        const thread = &threads[self.active];
+        if (thread.reply != null) return;
         const text = std.mem.trim(u8, self.draft, " \t\r\n");
         if (text.len == 0) return;
         if (!self.canSend()) {
             return self.setStatus("Sign in with ChatGPT or add an API key in Settings to start chatting.", .{});
         }
-        const thread = &threads[self.active];
         const conversation = &thread.conversation;
         if (!conversation.hasRoom(text.len)) {
             return self.setStatus("This thread is full. Start a new one.", .{});
         }
 
+        // Optimistic: the message shows and the composer clears right away.
         if (conversation.count == 0) thread.setTitle(text);
         conversation.push(.user, text);
+        self.draft = "";
+        thread.draft_len = 0;
+        self.status_len = 0;
+        self.startReply(self.active, effects);
+    }
+
+    /// Sends the thread's last message again after a failure.
+    pub fn retry(self: *State, effects: *Effects) void {
+        const thread = &threads[self.active];
+        if (thread.reply != null or !thread.failed) return;
+        if (!self.canSend()) {
+            return self.setStatus("Sign in with ChatGPT or add an API key in Settings to start chatting.", .{});
+        }
+        self.startReply(self.active, effects);
+    }
+
+    /// Asks for a reply to everything in the thread so far.
+    fn startReply(self: *State, index: u32, effects: *Effects) void {
+        const thread = &threads[index];
+        const conversation = &thread.conversation;
+        std.debug.assert(conversation.count > 0);
+        std.debug.assert(conversation.entries[conversation.count - 1].role == .user);
         const sent = conversation.count;
         conversation.push(.assistant, "");
-        self.reply = effects.spawn(Reply, &.{
-            .thread = self.active,
+        thread.failed = false;
+        thread.stopping = false;
+        thread.started_ns = 0;
+        thread.revealed = 0;
+        thread.reply = effects.spawn(Reply, &.{
+            .thread = index,
             .count = sent,
             .model = self.model,
             .effort = self.effort,
             .chatgpt = self.auth == .signed_in,
+            .key = .of(settings.api_key.get()),
         }, .{
             .on_result = effects.handler(State.onChunk),
             .on_done = effects.handler(State.onDone),
         }) catch |err| switch (err) {
             error.JobBusy => {
-                dropFailedTurn(self.active);
-                return self.setStatus("Halo is busy. Try again in a moment.", .{});
+                conversation.dropLast();
+                thread.setError("Too many replies are running. Try again when one finishes.", .{});
+                return;
             },
         };
-        self.reply_thread = self.active;
-        self.draft = "";
-        self.status_len = 0;
     }
 
     pub fn stop(self: *State, effects: *Effects) void {
-        if (self.reply) |id| effects.cancelJob(id);
+        const thread = &threads[self.active];
+        const id = thread.reply orelse return;
+        // Optimistic: the composer is ready again before the job confirms.
+        thread.stopping = true;
+        effects.cancelJob(id);
     }
 
-    pub fn onChunk(self: *State, effects: *Effects) void {
+    fn threadOf(id: ?gooey.JobId) ?*Thread {
+        const job = id orelse return null;
+        for (threads[0..thread_count]) |*thread| {
+            const reply = thread.reply orelse continue;
+            if (reply.slot == job.slot and reply.generation == job.generation) return thread;
+        }
+        return null;
+    }
+
+    pub fn onChunk(_: *State, effects: *Effects) void {
+        const thread = threadOf(effects.jobId()) orelse return;
+        if (thread.stopping) return;
         const chunk = effects.jobResult(Reply).?;
-        threads[self.reply_thread].conversation.extendLast(chunk.bytes[0..chunk.len]);
+        thread.conversation.extendLast(chunk.bytes[0..chunk.len]);
     }
 
     pub fn onDone(self: *State, effects: *Effects) void {
-        self.reply = null;
-        const conversation = &threads[self.reply_thread].conversation;
+        const thread = threadOf(effects.jobId()) orelse return;
+        thread.reply = null;
+        const conversation = &thread.conversation;
         const partial = conversation.entries[conversation.count - 1].len > 0;
+        if (thread.stopping) {
+            // Keep what arrived before Stop; drop the empty reply.
+            thread.stopping = false;
+            thread.revealed = std.math.maxInt(u32);
+            if (!partial) conversation.dropLast();
+            return;
+        }
         switch (effects.jobDone().?.outcome) {
             .finished => {},
-            // Keep what arrived before Stop; drop the turn if nothing did.
-            .cancelled => if (!partial) dropFailedTurn(self.reply_thread),
+            .cancelled => if (!partial) conversation.dropLast(),
             .failed => |err| {
-                dropFailedTurn(self.reply_thread);
+                // Keep the user's message and offer Retry right under it.
+                conversation.dropLast();
                 if (err == error.SignInExpired) {
                     self.signOut();
-                    self.setStatus("Your ChatGPT sign-in expired. Sign in again in Settings.", .{});
+                    thread.setError("Your ChatGPT sign-in expired. Sign in again in Settings.", .{});
                 } else if (err == error.PlanUsageNotGranted) {
-                    self.setStatus("Your ChatGPT plan does not allow this app yet.", .{});
+                    thread.setError("Your ChatGPT plan does not allow this app yet.", .{});
+                } else if (err == error.Authentication) {
+                    thread.setError("The API key was rejected. Check it in Settings.", .{});
+                } else if (err == error.ApiConnection) {
+                    thread.setError("Could not reach OpenAI. Check your connection.", .{});
                 } else {
-                    self.setStatus("Error: {t}", .{err});
+                    thread.setError("Not sent: {t}", .{err});
                 }
             },
         }
@@ -652,16 +851,40 @@ pub const State = struct {
         };
     }
 
-    pub fn saveKey(self: *State) void {
-        if (self.reply != null) return;
+    /// Optimistic: the key is used at once and checked in the background.
+    pub fn saveKey(self: *State, effects: *Effects) void {
         const key = std.mem.trim(u8, self.key_draft, " \t\r\n");
+        if (key.len == 0) return;
+        self.previous_key = settings.api_key;
         settings.api_key.set(key);
         self.key_draft = "";
+        self.key_state = .checking;
+        if (self.key_check) |id| effects.cancelJob(id);
+        self.key_check = effects.spawn(KeyCheck, &.{ .key = .of(key) }, .{
+            .on_done = effects.handler(State.onKeyChecked),
+        }) catch null;
+        if (self.key_check == null) self.key_state = .none;
+        self.warm(effects);
+    }
+
+    pub fn onKeyChecked(self: *State, effects: *Effects) void {
+        self.key_check = null;
+        self.key_state = switch (effects.jobDone().?.outcome) {
+            .finished => .ok,
+            .cancelled => self.key_state,
+            .failed => |err| if (err == error.Authentication) .rejected else .unchecked,
+        };
+    }
+
+    pub fn undoKey(self: *State) void {
+        settings.api_key = self.previous_key;
+        self.previous_key.len = 0;
+        self.key_state = .none;
     }
 
     pub fn clearKey(self: *State) void {
-        if (self.reply != null) return;
         settings.api_key.len = 0;
+        self.key_state = .none;
     }
 
     // ---- ChatGPT sign-in
@@ -673,19 +896,27 @@ pub const State = struct {
             .on_done = effects.handler(State.onSignInDone),
         }) catch return self.setStatus("Halo is busy. Try again in a moment.", .{});
         self.auth = .signing_in;
+        self.sign_in_step = .opening;
         self.sign_in_url.len = 0;
         self.status_len = 0;
     }
 
     pub fn cancelSignIn(self: *State, effects: *Effects) void {
-        if (self.sign_in) |id| effects.cancelJob(id);
+        const id = self.sign_in orelse return;
+        // Optimistic: back to signed out at once.
+        self.auth = .signed_out;
+        effects.cancelJob(id);
     }
 
     pub fn onSignInResult(self: *State, effects: *Effects) void {
         const result = effects.jobResult(SignIn).?;
         const value = result.bytes[0..result.len];
         switch (result.kind) {
-            .url => self.sign_in_url.set(value),
+            .url => {
+                self.sign_in_url.set(value);
+                self.sign_in_step = .waiting;
+            },
+            .finishing => self.sign_in_step = .finishing,
             .email => self.email.set(value),
         }
     }
@@ -693,7 +924,10 @@ pub const State = struct {
     pub fn onSignInDone(self: *State, effects: *Effects) void {
         self.sign_in = null;
         switch (effects.jobDone().?.outcome) {
-            .finished => self.auth = .signed_in,
+            .finished => {
+                self.auth = .signed_in;
+                self.warm(effects);
+            },
             .cancelled => self.auth = .signed_out,
             .failed => |err| {
                 self.auth = .signed_out;
@@ -707,13 +941,13 @@ pub const State = struct {
     }
 
     pub fn signOut(self: *State) void {
-        if (self.reply != null) return;
         self.auth = .signed_out;
         self.email.len = 0;
         const io = main_io orelse return;
         var dir = openDataDir(io) catch return;
         defer dir.close(io);
         // Keep the host id and client id so the next sign-in reuses them.
+        // Replies already running keep their own copy of the tokens.
         dir.deleteFile(io, creds_file) catch {};
     }
 
@@ -725,13 +959,17 @@ pub const State = struct {
     fn status(self: *const State) []const u8 {
         return self.status_bytes[0..self.status_len];
     }
-
-    fn thinking(self: *const State) bool {
-        if (self.reply == null or self.reply_thread != self.active) return false;
-        const conversation = &threads[self.active].conversation;
-        return conversation.entries[conversation.count - 1].len == 0;
-    }
 };
+
+const SignInStep = enum { opening, waiting, finishing };
+const KeyState = enum { none, checking, ok, rejected, unchecked };
+
+/// The composer's id, recorded while rendering so handlers can focus it.
+var composer_id: ?gooey.ElementId = null;
+
+fn focusComposer(effects: *Effects) void {
+    if (composer_id) |id| effects.focus(id);
+}
 
 /// Where Halo keeps the ChatGPT sign-in files.
 fn setDataPath(environ: *const std.process.Environ.Map) void {
@@ -750,14 +988,6 @@ fn setDataPath(environ: *const std.process.Environ.Map) void {
     settings.data_path.set(path);
 }
 
-/// Removes an unanswered turn so the next request stays valid.
-fn dropFailedTurn(thread: u32) void {
-    const conversation = &threads[thread].conversation;
-    conversation.dropLast(); // the reply
-    conversation.dropLast(); // the user message
-    if (conversation.count == 0) threads[thread].title_len = 0;
-}
-
 const limits = blk: {
     var value = gooey.ResourceLimits.standard;
     value.build.text_bytes_frame_max = 256 * 1024;
@@ -774,7 +1004,8 @@ pub const App = gooey.App(State, render, .{
     .min_height = 480,
     .limits = limits,
     .theme = &start_theme,
-    .jobs = &.{ Reply, SignIn },
+    .jobs = &.{ Reply, SignIn, Warm, KeyCheck },
+    .on_deinit = State.onDeinit,
     .on_init = State.onInit,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
         .{ .keys = "enter", .action = ui.action(Send), .key_context = gooey.keymaps.context_area },
@@ -956,19 +1187,31 @@ const ThreadRow = struct {
             .key = key,
             .on_click = cx.on(State.openThread, .{ .arg = self.index }),
             .style = .{
+                .direction = .row,
                 .width = .{ .grow = 1 },
                 .padding = .symmetric(10, 8),
+                .gap = 8,
+                .alignment = .center_cross,
                 .corner_radius = .all(8),
                 .background = background,
                 .cursor = .pointer,
             },
             .a11y = .{ .role = .button, .label = threads[self.index].title(), .selected = self.active },
         }, .{
-            ui.text(threads[self.index].title(), .{
-                .size = 14,
-                .color = rgba(if (self.active) palette.text else palette.secondary),
-                .overflow = .ellipsis,
+            ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{
+                ui.text(threads[self.index].title(), .{
+                    .size = 14,
+                    .color = rgba(if (self.active) palette.text else palette.secondary),
+                    .overflow = .ellipsis,
+                }),
             }),
+            // A thread that is still replying gets a small dot.
+            if (threads[self.index].busy()) ui.box(.{ .style = .{
+                .width = .{ .fixed = 6 },
+                .height = .{ .fixed = 6 },
+                .corner_radius = .all(3),
+                .background = rgba(palette.muted),
+            } }, .{}) else null,
         }));
     }
 };
@@ -1072,7 +1315,8 @@ fn statusLine(cx: *Cx) void {
 const Transcript = struct {
     pub fn render(_: Transcript, cx: *Cx) void {
         const s = cx.state(State);
-        const conversation = &threads[s.active].conversation;
+        const thread = &threads[s.active];
+        const conversation = &thread.conversation;
         if (conversation.count == 0) {
             const prompt = if (s.canSend()) "How can I help?" else "Sign in with ChatGPT or add an API key in Settings.";
             cx.render(ui.text(prompt, .{ .size = 22, .weight = .semibold, .color = rgba(palette.secondary) }));
@@ -1080,14 +1324,39 @@ const Transcript = struct {
         }
         for (conversation.entries[0..conversation.count], 0..) |entry, index| {
             const last = index + 1 == conversation.count;
-            if (entry.role == .assistant and entry.len == 0 and last) {
-                if (s.thinking()) cx.render(Thinking{});
-                continue;
+            var body = conversation.text(entry);
+            if (entry.role == .assistant and last) {
+                if (entry.len == 0) {
+                    if (thread.busy()) cx.render(Thinking{ .thread = thread });
+                    continue;
+                }
+                body = body[0..reveal(cx, thread, body)];
             }
-            cx.render(Message{ .entry = entry, .body = conversation.text(entry), .index = @intCast(index) });
+            cx.render(Message{ .entry = entry, .body = body, .index = @intCast(index) });
         }
+        if (thread.failed) cx.render(FailedNote{ .text = thread.errorText() });
     }
 };
+
+/// How much of the newest reply to show. Network chunks arrive in bursts;
+/// revealing a share of the backlog each frame turns them into steady typing.
+fn reveal(cx: *Cx, thread: *Thread, body: []const u8) usize {
+    if (thread.revealed >= body.len) {
+        if (thread.reply == null) thread.revealed = std.math.maxInt(u32);
+        return body.len;
+    }
+    const backlog = body.len - thread.revealed;
+    var end = thread.revealed + backlog / 5 + 3;
+    if (end >= body.len) {
+        end = body.len;
+    } else {
+        // Do not cut a UTF-8 character in half.
+        while (end < body.len and (body[end] & 0xc0) == 0x80) end += 1;
+    }
+    thread.revealed = @intCast(end);
+    cx.requestRenderAfter(16);
+    return end;
+}
 
 /// User messages sit in a bubble on the right. Assistant replies are plain text.
 const Message = struct {
@@ -1117,16 +1386,68 @@ const Message = struct {
     }
 };
 
+const still_thinking_ns = 8 * std.time.ns_per_s;
+
 /// Muted "Thinking" text that gently pulses until the first words arrive.
+/// After a long wait it says "Still thinking" so it never looks stuck.
 const Thinking = struct {
-    pub fn render(_: Thinking, cx: *Cx) void {
-        const seconds = @as(f64, @floatFromInt(cx.now() % (60 * std.time.ns_per_s))) / std.time.ns_per_s;
+    thread: *Thread,
+
+    pub fn render(self: Thinking, cx: *Cx) void {
+        const now = cx.now();
+        if (self.thread.started_ns == 0) self.thread.started_ns = now;
+        const waited = now -| self.thread.started_ns;
+        const seconds = @as(f64, @floatFromInt(now % (60 * std.time.ns_per_s))) / std.time.ns_per_s;
         const wave: f32 = @floatCast(0.5 + 0.5 * @sin(seconds * std.math.tau / 1.6));
         cx.requestRenderAfter(33);
-        cx.render(ui.text("Thinking", .{
+        cx.render(ui.text(if (waited > still_thinking_ns) "Still thinking" else "Thinking", .{
             .size = cx.theme().font_size_base,
             .color = rgba(palette.muted.withAlpha(0.45 + 0.55 * wave)),
         }));
+    }
+};
+
+/// Shown under a message that got no reply, with a way to send it again.
+const FailedNote = struct {
+    text: []const u8,
+
+    pub fn render(self: FailedNote, cx: *Cx) void {
+        cx.render(ui.box(.{ .style = .{
+            .direction = .row,
+            .width = .{ .grow = 1 },
+            .gap = 10,
+            .alignment = .{ .main = .end, .cross = .center },
+        } }, .{
+            ui.text(self.text, .{ .size = 13, .color = rgba(palette.danger), .wrap = .words }),
+            RetryLink{},
+        }));
+    }
+};
+
+const RetryLink = struct {
+    pub fn render(_: RetryLink, cx: *Cx) void {
+        const key: gooey.Key = .{ .name = "retry" };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{
+            .key = key,
+            .on_click = cx.on(State.retry, .{}),
+            .style = .{
+                .padding = .symmetric(8, 4),
+                .corner_radius = .all(6),
+                .background = if (hovered) rgba(palette.hover) else null,
+                .cursor = .pointer,
+            },
+            .a11y = .{ .role = .button, .label = "Retry" },
+        }, .{
+            ui.text("Retry", .{ .size = 13, .weight = .semibold, .color = rgba(palette.text) }),
+        }));
+    }
+};
+
+/// Records the composer's id so New thread can put the cursor there.
+const ComposerProbe = struct {
+    pub fn render(_: ComposerProbe, cx: *Cx) void {
+        composer_id = cx.id(.{ .name = "composer" });
     }
 };
 
@@ -1136,7 +1457,7 @@ const Composer = struct {
     pub fn render(_: Composer, cx: *Cx) void {
         const s = cx.state(State);
         const lines: u16 = @intCast(@min(std.mem.count(u8, s.draft, "\n") + 1, 8));
-        const busy = s.reply != null;
+        const busy = threads[s.active].busy();
         cx.render(ui.box(.{ .style = .{
             .width = .{ .grow = 1 },
             .width_max = chat_width_max,
@@ -1156,6 +1477,7 @@ const Composer = struct {
                     .corner_radius = .all(12),
                 },
             }, .{
+                ComposerProbe{},
                 TextArea{
                     .key = "composer",
                     .placeholder = "Message Halo",
@@ -1590,7 +1912,6 @@ const ModelsPage = struct {
 const KeysPage = struct {
     pub fn render(_: KeysPage, cx: *Cx) void {
         const s = cx.state(State);
-        const busy = s.reply != null;
         cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 24 } }, .{
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 8 } }, .{
                 heading("ChatGPT"),
@@ -1611,7 +1932,6 @@ const KeysPage = struct {
                         .key = "sign-out",
                         .label = "Sign out",
                         .variant = .secondary,
-                        .disabled = busy,
                         .on_click = cx.on(State.signOut, .{}),
                     },
                 },
@@ -1623,12 +1943,7 @@ const KeysPage = struct {
             } }, .{}),
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 8 } }, .{
                 heading("OpenAI API key"),
-                note(if (s.auth == .signed_in)
-                    "Halo uses your ChatGPT sign-in while you are signed in."
-                else if (settings.api_key.len > 0)
-                    "A key is set for this session."
-                else
-                    "Paste a key from platform.openai.com. Halo keeps it until you quit."),
+                KeyStatus{},
                 ui.box(.{ .style = .{ .direction = .row, .width = .{ .grow = 1 }, .gap = 8, .alignment = .center_cross } }, .{
                     TextInput{
                         .key = "api-key",
@@ -1640,14 +1955,19 @@ const KeysPage = struct {
                     Button{
                         .key = "save-key",
                         .label = "Save",
-                        .disabled = busy or s.key_draft.len == 0,
+                        .disabled = s.key_draft.len == 0,
                         .on_click = cx.on(State.saveKey, .{}),
                     },
+                    if (s.key_state == .rejected and s.previous_key.len > 0) Button{
+                        .key = "undo-key",
+                        .label = "Undo",
+                        .variant = .secondary,
+                        .on_click = cx.on(State.undoKey, .{}),
+                    } else null,
                     if (settings.api_key.len > 0) Button{
                         .key = "clear-key",
                         .label = "Remove",
                         .variant = .secondary,
-                        .disabled = busy,
                         .on_click = cx.on(State.clearKey, .{}),
                     } else null,
                 }),
@@ -1662,16 +1982,51 @@ const ChatGptStatus = struct {
         switch (s.auth) {
             .signed_out => cx.render(note("Use your ChatGPT plan instead of an API key. OpenAI allows this for personal and open-source apps like Halo.")),
             .signed_in => cx.render(note(if (s.email.get()) |email| email else "Signed in.")),
-            .signing_in => cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 6 } }, .{
-                note("Finish signing in in your browser. If it did not open, visit this link:"),
-                ui.text(s.sign_in_url.get() orelse "Starting...", .{
-                    .size = 12,
-                    .color = rgba(palette.secondary),
-                    .wrap = .words,
-                    .line_count_max = 3,
-                    .overflow = .ellipsis,
-                }),
-            })),
+            .signing_in => {
+                s.sign_in_link = s.sign_in_url.get() orelse "";
+                cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 6 } }, .{
+                    SignInSteps{ .step = s.sign_in_step },
+                    if (s.sign_in_step == .waiting) note("If your browser did not open, copy this link into it:") else null,
+                    if (s.sign_in_step == .waiting) TextInput{
+                        .key = "sign-in-link",
+                        .bind = &s.sign_in_link,
+                        .width = null,
+                        .accessible_name = "Sign-in link",
+                    } else null,
+                }));
+            },
+        }
+    }
+};
+
+const KeyStatus = struct {
+    pub fn render(_: KeyStatus, cx: *Cx) void {
+        const s = cx.state(State);
+        if (s.auth == .signed_in) return cx.render(note("Halo uses your ChatGPT sign-in while you are signed in."));
+        if (settings.api_key.len == 0) return cx.render(note("Paste a key from platform.openai.com. Halo keeps it until you quit."));
+        switch (s.key_state) {
+            .rejected => cx.render(ui.text("OpenAI rejected this key.", .{ .size = 13, .color = rgba(palette.danger) })),
+            .checking => cx.render(note("Key saved. Checking it with OpenAI...")),
+            .ok => cx.render(note("Key saved and working.")),
+            .unchecked => cx.render(note("Key saved. Halo could not reach OpenAI to check it.")),
+            .none => cx.render(note("A key is set for this session.")),
+        }
+    }
+};
+
+/// The three steps of Sign in with ChatGPT, with the current one in bold.
+const SignInSteps = struct {
+    step: SignInStep,
+
+    pub fn render(self: SignInSteps, cx: *Cx) void {
+        const names = [_][]const u8{ "Opening your browser", "Waiting for you to sign in", "Finishing" };
+        const current = @backingInt(self.step);
+        for (names, 0..) |name, index| {
+            cx.render(ui.text(name, .{
+                .size = 13,
+                .weight = if (index == current) .medium else .regular,
+                .color = rgba(if (index == current) palette.text else if (index < current) palette.secondary else palette.muted),
+            }));
         }
     }
 };
