@@ -130,23 +130,102 @@ fn rgba(color: Color) ui.ColorToken {
 
 // ---------------------------------------------------------------- models
 
-const Model = struct { name: []const u8, id: []const u8, reasoning: bool };
+const model_count_max = 32;
+const model_id_max = 64;
 
-const models = [_]Model{
-    .{ .name = "GPT 4o mini", .id = "gpt-4o-mini", .reasoning = false },
-    .{ .name = "GPT 4o", .id = "gpt-4o", .reasoning = false },
-    .{ .name = "GPT 4.1", .id = "gpt-4.1", .reasoning = false },
-    .{ .name = "GPT 4.1 mini", .id = "gpt-4.1-mini", .reasoning = false },
-    .{ .name = "GPT 4.1 nano", .id = "gpt-4.1-nano", .reasoning = false },
-    .{ .name = "o4 mini", .id = "o4-mini", .reasoning = true },
-    .{ .name = "o3", .id = "o3", .reasoning = true },
-    .{ .name = "o3 mini", .id = "o3-mini", .reasoning = true },
+/// One model in the selector. The list is loaded from OpenAI's models API
+/// for the signed-in account or API key, so it stays current.
+const Model = struct {
+    id_bytes: [model_id_max]u8 = undefined,
+    id_len: u8 = 0,
+    name_bytes: [model_id_max]u8 = undefined,
+    name_len: u8 = 0,
+
+    fn of(model_id: []const u8) Model {
+        var model: Model = .{};
+        const n = @min(model_id.len, model_id_max);
+        @memcpy(model.id_bytes[0..n], model_id[0..n]);
+        model.id_len = @intCast(n);
+        // "gpt-6.2-sol" reads as "GPT 6.2 sol".
+        var rest: []const u8 = model.id_bytes[0..n];
+        var out: usize = 0;
+        if (std.mem.startsWith(u8, rest, "gpt-")) {
+            @memcpy(model.name_bytes[0..4], "GPT ");
+            out = 4;
+            rest = rest[4..];
+        }
+        for (rest) |c| {
+            if (out == model_id_max) break;
+            model.name_bytes[out] = if (c == '-') ' ' else c;
+            out += 1;
+        }
+        model.name_len = @intCast(out);
+        return model;
+    }
+
+    fn id(self: *const Model) []const u8 {
+        return self.id_bytes[0..self.id_len];
+    }
+
+    fn name(self: *const Model) []const u8 {
+        return self.name_bytes[0..self.name_len];
+    }
+
+    fn reasoning(self: *const Model) bool {
+        return reasoningModel(self.id());
+    }
 };
+
+/// GPT 5 and later, and the o-series, take a reasoning effort.
+fn reasoningModel(id: []const u8) bool {
+    if (id.len >= 2 and id[0] == 'o' and std.ascii.isDigit(id[1])) return true;
+    if (std.mem.startsWith(u8, id, "gpt-") and id.len > 4 and std.ascii.isDigit(id[4])) {
+        return id[4] >= '5' or (id.len > 5 and std.ascii.isDigit(id[5]));
+    }
+    return false;
+}
+
+/// Keeps chat models people pick by hand: no dated snapshots, and no
+/// audio, image, search, embedding or other special-purpose models.
+fn chatModel(id: []const u8) bool {
+    const family = std.mem.startsWith(u8, id, "gpt-") or
+        (id.len >= 2 and id[0] == 'o' and std.ascii.isDigit(id[1]));
+    if (!family or id.len > model_id_max) return false;
+    const skip = [_][]const u8{
+        "audio",    "realtime", "tts",      "transcribe", "image", "search", "embedding",
+        "instruct", "codex",    "computer", "moderation", "-pro",  "oss",    "diarize",
+        "-16k",     "vision",   "preview",  "healthcare", "-law",  "cyber",  "rosalind",
+    };
+    for (skip) |word| if (std.mem.indexOf(u8, id, word) != null) return false;
+    // Dated snapshots end in a run of 4 or more digits, as in -2025-08-07 or -0613.
+    var parts = std.mem.splitScalar(u8, id, '-');
+    while (parts.next()) |part| {
+        if (part.len >= 4 and allDigits(part)) return false;
+    }
+    return true;
+}
+
+fn allDigits(text: []const u8) bool {
+    for (text) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// Shown until the account's own list arrives, newest first. From
+/// LiteLLM's OpenAI model catalog, checked 3 Dec 2026.
+const fallback_models = [_][]const u8{ "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol" };
+
+var model_table: [model_count_max]Model = undefined;
+var model_count: u32 = 0;
+
+fn useFallbackModels() void {
+    for (fallback_models, 0..) |id, index| model_table[index] = .of(id);
+    model_count = fallback_models.len;
+}
 
 const Effort = struct { name: []const u8, hint: []const u8, value: []const u8 };
 
 const efforts = [_]Effort{
-    // o-series models take low, medium or high, so Minimal is sent as low.
+    // Every reasoning model takes low, medium or high, so Minimal is sent as low.
     .{ .name = "Minimal", .hint = "Fastest", .value = "low" },
     .{ .name = "Low", .hint = "Faster replies", .value = "low" },
     .{ .name = "Medium", .hint = "Balanced", .value = "medium" },
@@ -374,13 +453,73 @@ pub const KeyCheck = struct {
     }
 };
 
+const ModelCopy = struct {
+    bytes: [model_id_max]u8,
+    len: u8,
+
+    fn of(model: *const Model) ModelCopy {
+        return .{ .bytes = model.id_bytes, .len = model.id_len };
+    }
+};
+
+/// Loads the chat models this account can use, newest first.
+pub const ModelList = struct {
+    pub const Input = struct { chatgpt: bool, key: KeyCopy };
+    pub const Result = struct { id: ModelCopy };
+    pub const posts_max: u32 = model_count_max;
+
+    pub fn run(input: *const Input, job: *gooey.Job(Result)) !void {
+        const gpa = std.heap.smp_allocator;
+        const io = job.io();
+        var session: ?siwc.Session = null;
+        defer if (session) |*s| s.deinit();
+        var dir: ?std.Io.Dir = null;
+        defer if (dir) |d| d.close(io);
+        if (input.chatgpt) {
+            dir = try openDataDir(io);
+            const creds = try siwc.Credentials.load(gpa, io, dir.?, creds_file);
+            session = try siwc.Session.init(gpa, io, creds, .{
+                .store = .{ .dir = dir.?, .sub_path = creds_file },
+            });
+        }
+        var client = try zigai.Client.init(gpa, io, .{
+            .api_key = if (input.chatgpt) null else input.key.get(),
+            .api_key_provider = if (session) |*s| s.apiKeyProvider() else null,
+            .base_url = if (input.chatgpt) null else settings.base_url.get(),
+            .transport = if (http_ready) http.transport() else null,
+        });
+        defer client.deinit();
+        const list = try client.models().list(.{});
+        defer list.deinit();
+
+        var picked: [model_count_max * 4]zigai.models.Model = undefined;
+        var count: usize = 0;
+        for (list.value.data) |model| {
+            if (count == picked.len) break;
+            if (!chatModel(model.id)) continue;
+            picked[count] = model;
+            count += 1;
+        }
+        std.mem.sort(zigai.models.Model, picked[0..count], {}, newerFirst);
+        for (picked[0..@min(count, model_count_max)]) |model| {
+            const entry: Model = .of(model.id);
+            if (!job.post(&.{ .id = .of(&entry) })) return error.Canceled;
+        }
+    }
+
+    fn newerFirst(_: void, a: zigai.models.Model, b: zigai.models.Model) bool {
+        if (a.created != b.created) return a.created > b.created;
+        return std.mem.lessThan(u8, a.id, b.id);
+    }
+};
+
 /// Background job that streams one reply.
 pub const Reply = struct {
     pub const Input = struct {
         thread: u32,
         /// How many entries of the thread to send.
         count: u32,
-        model: u32,
+        model: ModelCopy,
         effort: u32,
         chatgpt: bool,
         /// A copy, so saving a new key never races a running reply.
@@ -433,11 +572,11 @@ pub const Reply = struct {
             });
         }
 
-        const model = models[input.model];
+        const model_id = input.model.bytes[0..input.model.len];
         var stream = client.chat().completions().createStream(.{
-            .model = model.id,
+            .model = model_id,
             .messages = messages.items,
-            .reasoning_effort = if (model.reasoning) efforts[input.effort].value else null,
+            .reasoning_effort = if (reasoningModel(model_id)) efforts[input.effort].value else null,
         }, .{}) catch |err| return signInError(&session, err);
         defer stream.deinit();
 
@@ -511,7 +650,7 @@ pub const SignIn = struct {
         if (!postText(job, .url, sign_in.url)) return error.Canceled;
         openBrowser(gpa, io, sign_in.url) catch {};
 
-        var callback = try server.wait(io, &sign_in, .{});
+        var callback = try waitForCallback(&server, io, &sign_in);
         defer callback.deinit(gpa);
         if (client_id == null) try dir.writeFile(io, .{ .sub_path = client_id_file, .data = callback.client_id });
         if (!postText(job, .finishing, "")) return error.Canceled;
@@ -532,6 +671,102 @@ pub const SignIn = struct {
         return job.post(&result);
     }
 };
+
+/// Waits for the browser to come back to 127.0.0.1 with the sign-in code.
+/// Like zigai's CallbackServer.wait, but it works on Windows, where Zig's
+/// threaded Io cannot read a socket with a deadline. It has no overall
+/// deadline: the user can cancel the sign-in from Settings.
+fn waitForCallback(server: *siwc.CallbackServer, io: std.Io, sign_in: *const siwc.SignIn) !siwc.Callback {
+    while (true) {
+        const stream = try server.server.accept(io);
+        defer stream.close(io);
+
+        var head_buf: [8192]u8 = undefined;
+        // Browsers may open spare connections that never send a request,
+        // so each read has its own time limit.
+        const head = readHead(io, stream, &head_buf, .fromSeconds(10)) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        var write_buf: [512]u8 = undefined;
+        var writer = stream.writer(io, &write_buf);
+        const w = &writer.interface;
+
+        const line_end = std.mem.findScalar(u8, head, '\n') orelse head.len;
+        var parts = std.mem.tokenizeScalar(u8, std.mem.trim(u8, head[0..line_end], "\r\n"), ' ');
+        const method = parts.next() orelse "";
+        const target = parts.next() orelse "";
+        const path, const query = std.mem.cutScalar(u8, target, '?') orelse .{ target, "" };
+        if (!std.mem.eql(u8, method, "GET") or !std.mem.eql(u8, path, siwc.callback_path)) {
+            respond(w, "404 Not Found", "Not found.");
+            continue;
+        }
+        if (sign_in.handleCallback(query)) |callback| {
+            respond(w, "200 OK", "Signed in to Halo. You can close this window.");
+            return callback;
+        } else |err| switch (err) {
+            // Not from this sign-in: ignore it and keep waiting.
+            error.StateMismatch => respond(w, "400 Bad Request", "Invalid sign-in request."),
+            error.OutOfMemory, error.Canceled => return err,
+            else => {
+                respond(w, "400 Bad Request", "Sign-in failed. You can close this window and try again in Halo.");
+                return err;
+            },
+        }
+    }
+}
+
+const HeadEvent = union(enum) {
+    read: anyerror![]u8,
+    timer: std.Io.Cancelable!void,
+};
+
+/// Reads a request head, giving up after `limit`. The read and a timer
+/// race, and the loser is cancelled.
+fn readHead(io: std.Io, stream: std.Io.net.Stream, buf: []u8, limit: std.Io.Duration) anyerror![]u8 {
+    var events: [2]HeadEvent = undefined;
+    var select: std.Io.Select(HeadEvent) = .init(io, &events);
+    try select.concurrent(.read, readHeadBlocking, .{ io, stream, buf });
+    select.concurrent(.timer, sleepFor, .{ io, limit }) catch {
+        // No timer available: wait for the read alone.
+        const first = try select.await();
+        return first.read;
+    };
+    const first = select.await() catch |err| {
+        while (select.cancel()) |_| {}
+        return err;
+    };
+    while (select.cancel()) |_| {}
+    return switch (first) {
+        .read => |result| result,
+        .timer => error.Timeout,
+    };
+}
+
+fn readHeadBlocking(io: std.Io, stream: std.Io.net.Stream, buf: []u8) anyerror![]u8 {
+    var len: usize = 0;
+    while (std.mem.find(u8, buf[0..len], "\r\n\r\n") == null) {
+        if (len == buf.len) return error.HeadTooLarge;
+        var data = [_][]u8{buf[len..]};
+        const result = try io.operate(.{ .net_read = .{
+            .socket_handle = stream.socket.handle,
+            .data = &data,
+        } });
+        const n = (try result.net_read).data_len;
+        if (n == 0) return error.EndOfStream;
+        len += n;
+    }
+    return buf[0..len];
+}
+
+fn sleepFor(io: std.Io, duration: std.Io.Duration) std.Io.Cancelable!void {
+    return io.sleep(duration, .awake);
+}
+
+fn respond(w: *std.Io.Writer, status: []const u8, text: []const u8) void {
+    w.print("HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, text.len, text }) catch return;
+    w.flush() catch {};
+}
 
 fn openBrowser(gpa: std.mem.Allocator, io: std.Io, url: []const u8) !void {
     const result = switch (builtin.os.tag) {
@@ -557,7 +792,11 @@ pub const State = struct {
 
     active: u32 = 0,
 
-    model: u32 = 0,
+    /// The selected model's id. Kept by id so a refreshed list keeps it.
+    model: ModelCopy = .{ .bytes = undefined, .len = 0 },
+    model_list: ?gooey.JobId = null,
+    incoming: [model_count_max]Model = undefined,
+    incoming_count: u32 = 0,
     effort: u32 = 2,
     selector_open: bool = false,
 
@@ -588,17 +827,62 @@ pub const State = struct {
         http_ready = true;
         if (init.environ.get("OPENAI_API_KEY")) |key| settings.api_key.set(key);
         if (init.environ.get("OPENAI_BASE_URL")) |url| settings.base_url.set(url);
-        if (init.environ.get("HALO_MODEL")) |id| {
-            for (models, 0..) |model, index| {
-                if (std.mem.eql(u8, model.id, id)) self.model = @intCast(index);
-            }
-        }
+        useFallbackModels();
+        self.model = .of(&model_table[0]);
+        if (init.environ.get("HALO_MODEL")) |id| self.model = .of(&Model.of(id));
         setDataPath(init.environ);
         self.loadAccount(init.io);
         threads[0] = .{};
         thread_count = 1;
         self.applyTheme(effects);
         self.warm(effects);
+        self.loadModels(effects);
+    }
+
+    /// Fetches the account's models in the background. The current list
+    /// stays until the new one is complete.
+    fn loadModels(self: *State, effects: *Effects) void {
+        if (!self.canSend()) return;
+        if (self.model_list) |id| effects.cancelJob(id);
+        self.incoming_count = 0;
+        self.model_list = effects.spawn(ModelList, &.{
+            .chatgpt = self.auth == .signed_in,
+            .key = .of(settings.api_key.get()),
+        }, .{
+            .on_result = effects.handler(State.onModel),
+            .on_done = effects.handler(State.onModelsDone),
+        }) catch null;
+    }
+
+    pub fn onModel(self: *State, effects: *Effects) void {
+        if (!sameJob(effects.jobId(), self.model_list)) return;
+        const result = effects.jobResult(ModelList).?;
+        if (self.incoming_count == model_count_max) return;
+        self.incoming[self.incoming_count] = .of(result.id.bytes[0..result.id.len]);
+        self.incoming_count += 1;
+    }
+
+    pub fn onModelsDone(self: *State, effects: *Effects) void {
+        if (!sameJob(effects.jobId(), self.model_list)) return;
+        self.model_list = null;
+        if (effects.jobDone().?.outcome != .finished or self.incoming_count == 0) return;
+        const had = self.modelIndex() != null;
+        @memcpy(model_table[0..self.incoming_count], self.incoming[0..self.incoming_count]);
+        model_count = self.incoming_count;
+        // A model the account cannot use falls back to its newest one.
+        if (!had or self.modelIndex() == null) self.model = .of(&model_table[0]);
+    }
+
+    fn modelIndex(self: *const State) ?u32 {
+        for (model_table[0..model_count], 0..) |*model, index| {
+            if (std.mem.eql(u8, model.id(), self.model.bytes[0..self.model.len])) return @intCast(index);
+        }
+        return null;
+    }
+
+    fn modelName(self: *const State) []const u8 {
+        if (self.modelIndex()) |index| return model_table[index].name();
+        return self.model.bytes[0..self.model.len];
     }
 
     fn loadAccount(self: *State, io: std.Io) void {
@@ -727,6 +1011,12 @@ pub const State = struct {
         effects.cancelJob(id);
     }
 
+    fn sameJob(a: ?gooey.JobId, b: ?gooey.JobId) bool {
+        const x = a orelse return false;
+        const y = b orelse return false;
+        return x.slot == y.slot and x.generation == y.generation;
+    }
+
     fn threadOf(id: ?gooey.JobId) ?*Thread {
         const job = id orelse return null;
         for (threads[0..thread_count]) |*thread| {
@@ -792,8 +1082,8 @@ pub const State = struct {
     }
 
     pub fn selectModel(self: *State, index: u32, effects: *Effects) void {
-        std.debug.assert(index < models.len);
-        self.model = index;
+        std.debug.assert(index < model_count);
+        self.model = .of(&model_table[index]);
         effects.stopPropagation();
     }
 
@@ -861,6 +1151,7 @@ pub const State = struct {
         }) catch null;
         if (self.key_check == null) self.key_state = .none;
         self.warm(effects);
+        self.loadModels(effects);
     }
 
     pub fn onKeyChecked(self: *State, effects: *Effects) void {
@@ -923,6 +1214,7 @@ pub const State = struct {
             .finished => {
                 self.auth = .signed_in;
                 self.warm(effects);
+                self.loadModels(effects);
             },
             .cancelled => self.auth = .signed_out,
             .failed => |err| {
@@ -1000,7 +1292,7 @@ pub const App = gooey.App(State, render, .{
     .min_height = 480,
     .limits = limits,
     .theme = &start_theme,
-    .jobs = &.{ Reply, SignIn, Warm, KeyCheck },
+    .jobs = &.{ Reply, SignIn, Warm, KeyCheck, ModelList },
     .on_init = State.onInit,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
         .{ .keys = "enter", .action = ui.action(Send), .key_context = gooey.keymaps.context_area },
@@ -1523,7 +1815,7 @@ const ModelSelector = struct {
             },
             .a11y = .{ .role = .button, .label = "Model and effort", .expanded = s.selector_open, .has_popup = true },
         }, .{
-            ui.text(models[s.model].name, .{ .size = 13, .weight = .semibold, .color = rgba(palette.secondary) }),
+            ui.text(s.modelName(), .{ .size = 13, .weight = .semibold, .color = rgba(palette.secondary) }),
             ui.text(efforts[s.effort].name, .{ .size = 13, .color = rgba(palette.muted) }),
             iconBox(&icon_chevron, 14),
             if (s.selector_open) SelectorPopover{} else null,
@@ -1560,7 +1852,7 @@ const SelectorPopover = struct {
                     .height = .{ .grow = 1 },
                     .gap = 4,
                     .scroll = .{ .y = true },
-                } }, .{ModelRows{ .selected = s.model }}),
+                } }, .{ModelRows{ .selected = s.modelIndex() }}),
             }),
             ui.box(.{ .style = .{
                 .width = .{ .fixed = 1 },
@@ -1586,15 +1878,15 @@ const PaneTitle = struct {
 };
 
 const ModelRows = struct {
-    selected: u32,
+    selected: ?u32,
 
     pub fn render(self: ModelRows, cx: *Cx) void {
-        for (models, 0..) |model, index| {
+        for (model_table[0..model_count], 0..) |*model, index| {
             cx.render(PickRow{
                 .index = @intCast(index),
-                .label = model.name,
+                .label = model.name(),
                 .hint = null,
-                .selected = index == self.selected,
+                .selected = self.selected != null and index == self.selected.?,
                 .on_click = cx.on(State.selectModel, .{ .arg = @as(u32, @intCast(index)) }),
             });
         }
@@ -1896,13 +2188,13 @@ const ModelsPage = struct {
     pub fn render(_: ModelsPage, cx: *Cx) void {
         const s = cx.state(State);
         cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 }, .gap = 10 } }, .{
-            note("The model new messages use. You can also change it below the composer. Effort only applies to o-series models."),
+            note("The model new messages use. You can also change it below the composer. Effort applies to reasoning models (GPT 5 and later, and o-series). The list comes from your account."),
             ui.box(.{ .key = .{ .name = "model-list" }, .style = .{
                 .width = .{ .grow = 1 },
                 .height = .{ .grow = 1 },
                 .gap = 4,
                 .scroll = .{ .y = true },
-            } }, .{ModelRows{ .selected = s.model }}),
+            } }, .{ModelRows{ .selected = s.modelIndex() }}),
         }));
     }
 };
@@ -2037,3 +2329,23 @@ const AboutPage = struct {
         }));
     }
 };
+
+test "chat model filter" {
+    const t = std.testing;
+    try t.expect(chatModel("gpt-6.2-sol"));
+    try t.expect(chatModel("gpt-5.5"));
+    try t.expect(chatModel("o3"));
+    try t.expect(!chatModel("gpt-6.2-sol-2026-11-12"));
+    try t.expect(!chatModel("gpt-4o-0613"));
+    try t.expect(!chatModel("gpt-6-astra-healthcare"));
+    try t.expect(!chatModel("gpt-image-2"));
+    try t.expect(!chatModel("gpt-4o-realtime-preview"));
+    try t.expect(!chatModel("text-embedding-3-large"));
+    try t.expect(!chatModel("chat"));
+    try t.expect(reasoningModel("gpt-6.2-sol"));
+    try t.expect(reasoningModel("gpt-5.5"));
+    try t.expect(reasoningModel("o4-mini"));
+    try t.expect(!reasoningModel("gpt-4o"));
+    try t.expect(!reasoningModel("gpt-4.1-mini"));
+    try t.expectEqualStrings("GPT 6.2 sol", Model.of("gpt-6.2-sol").name());
+}
