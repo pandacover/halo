@@ -851,7 +851,8 @@ const HeadEvent = union(enum) {
 fn readHead(io: std.Io, stream: std.Io.net.Stream, buf: []u8, limit: std.Io.Duration) anyerror![]u8 {
     var events: [2]HeadEvent = undefined;
     var select: std.Io.Select(HeadEvent) = .init(io, &events);
-    try select.concurrent(.read, readHeadBlocking, .{ io, stream, buf });
+    // Without threads to spare, read with no time limit.
+    select.concurrent(.read, readHeadBlocking, .{ io, stream, buf }) catch return readHeadBlocking(io, stream, buf);
     select.concurrent(.timer, sleepFor, .{ io, limit }) catch {
         // No timer available: wait for the read alone.
         const first = try select.await();
