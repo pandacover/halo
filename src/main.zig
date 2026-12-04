@@ -966,6 +966,7 @@ pub const State = struct {
 
     pub fn onInit(self: *State, init: gooey.Init, effects: *Effects) void {
         main_io = init.io;
+        allowAsync(init.io);
         http = .init(std.heap.smp_allocator, init.io);
         http_ready = true;
         if (init.environ.get("OPENAI_API_KEY")) |key| settings.api_key.set(key);
@@ -1520,6 +1521,20 @@ const KeyState = enum { none, checking, ok, rejected, unchecked };
 
 /// The composer's id, recorded while rendering so handlers can focus it.
 var composer_id: ?gooey.ElementId = null;
+
+/// Gooey keeps two threaded tasks per job slot running for the whole app,
+/// which fills std's default async limit (one less than the CPU count) on
+/// many machines. Past the limit `io.async` runs inline, so connecting to a
+/// host tries each address one after another, and an unreachable IPv6
+/// address stalls sign-in for minutes on Windows. Raising the limit lets
+/// the connection attempts race as std intends.
+fn allowAsync(io: std.Io) void {
+    const single = std.Io.Threaded.global_single_threaded;
+    if (io.vtable != single.io().vtable) return;
+    const threaded: *std.Io.Threaded = @ptrCast(@alignCast(io.userdata));
+    if (threaded == single) return;
+    threaded.setAsyncLimit(.limited(256));
+}
 
 fn focusComposer(effects: *Effects) void {
     if (composer_id) |id| effects.focus(id);
