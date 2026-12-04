@@ -20,6 +20,12 @@ const TextArea = components.TextArea;
 const Modal = components.Modal;
 const Lucide = components.Lucide;
 const log = std.log.scoped(.halo);
+const WrapArea = @import("wrap_area.zig").WrapArea;
+const WrapLayout = @import("wrap_area.zig").Layout;
+
+var composer_layout: WrapLayout = .{};
+var instructions_layout: WrapLayout = .{};
+var thread_instruction_layout: WrapLayout = .{};
 
 const version = "0.1.0";
 const system_prompt = "You are Halo, a helpful assistant. Keep answers clear and short.";
@@ -776,23 +782,54 @@ pub const SignIn = struct {
         if (!postText(job, .url, sign_in.url)) return error.Canceled;
         openBrowser(gpa, io, sign_in.url) catch {};
 
+        // While the user reads OpenAI's page, open a connection to the
+        // sign-in server, so finishing does not wait for one.
+        var warm = io.concurrent(warmAuth, .{}) catch null;
+        defer if (warm) |*w| w.cancel(io);
+
         var callback = try waitForCallback(&server, io, &sign_in);
+        const finish_start = std.Io.Timestamp.now(io, .awake);
         log.info("sign-in: callback received, exchanging the code", .{});
         defer callback.deinit(gpa);
         if (client_id == null) try dir.writeFile(io, .{ .sub_path = client_id_file, .data = callback.client_id });
         if (!postText(job, .finishing, "")) return error.Canceled;
 
-        var transport: zigai.transport.StdTransport = .init(gpa, io);
-        defer transport.deinit();
-        var creds = sign_in.exchange(io, transport.transport(), &callback, .{}) catch |err| {
-            log.err("sign-in: exchange failed: {t}", .{err});
+        if (warm) |*w| {
+            w.await(io);
+            warm = null;
+        }
+        log.info("sign-in: connection ready after {d} ms", .{msSince(io, finish_start)});
+        var own: zigai.transport.StdTransport = .init(gpa, io);
+        defer own.deinit();
+        const transport = if (http_ready) http.transport() else own.transport();
+        var creds = sign_in.exchange(io, transport, &callback, .{}) catch |err| {
+            log.err("sign-in: exchange failed after {d} ms: {t}", .{ msSince(io, finish_start), err });
             return err;
         };
         defer creds.deinit(gpa);
-        log.info("sign-in: exchange done, saving", .{});
+        log.info("sign-in: exchange done after {d} ms", .{msSince(io, finish_start)});
         try creds.save(gpa, io, dir, creds_file);
-        log.info("sign-in: saved", .{});
+        log.info("sign-in: saved after {d} ms", .{msSince(io, finish_start)});
         _ = postText(job, .email, creds.email orelse "");
+    }
+
+    /// Fetches OpenAI's signing keys through the shared client, which leaves
+    /// an open connection to auth.openai.com in its pool.
+    fn warmAuth() void {
+        if (!http_ready) return;
+        const start = std.Io.Timestamp.now(main_io.?, .awake);
+        const response = http.transport().send(.{
+            .method = .GET,
+            .url = zigai.chatgpt_auth.auth_base_url ++ "/.well-known/jwks.json",
+            .headers = &.{},
+        }) catch |err| {
+            log.warn("sign-in: warming the connection failed: {t}", .{err});
+            return;
+        };
+        defer response.close();
+        const body = response.readAll(std.heap.smp_allocator, 256 * 1024) catch return;
+        std.heap.smp_allocator.free(body);
+        log.info("sign-in: connection warmed in {d} ms", .{msSince(main_io.?, start)});
     }
 
     fn postText(job: *Job, kind: @FieldType(Result, "kind"), value: []const u8) bool {
@@ -899,6 +936,11 @@ fn sleepFor(io: std.Io, duration: std.Io.Duration) std.Io.Cancelable!void {
 fn respond(w: *std.Io.Writer, status: []const u8, text: []const u8) void {
     w.print("HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, text.len, text }) catch return;
     w.flush() catch {};
+}
+
+fn msSince(io: std.Io, start: std.Io.Timestamp) i64 {
+    const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
+    return @intCast(@divTrunc(elapsed.nanoseconds, std.time.ns_per_ms));
 }
 
 fn openBrowser(gpa: std.mem.Allocator, io: std.Io, url: []const u8) !void {
@@ -2036,7 +2078,6 @@ const ComposerProbe = struct {
 const Composer = struct {
     pub fn render(_: Composer, cx: *Cx) void {
         const s = cx.state(State);
-        const lines: u16 = @intCast(@min(std.mem.count(u8, s.draft, "\n") + 1, 8));
         const busy = threads[s.active].busy();
         cx.render(ui.box(.{ .style = .{
             .width = .{ .grow = 1 },
@@ -2062,7 +2103,7 @@ const Composer = struct {
                     .width = .{ .grow = 1 },
                     .gap = 4,
                     .alignment = .{ .cross = .end },
-                } }, .{ComposerInput{ .busy = busy, .lines = lines }}),
+                } }, .{ComposerInput{ .busy = busy }}),
             }),
             ui.box(.{ .style = .{
                 .direction = .row,
@@ -2081,12 +2122,10 @@ const composer_context = ui.KeyContext.named("Composer");
 
 const ComposerInput = struct {
     busy: bool,
-    lines: u16,
 
     pub fn render(self: ComposerInput, cx: *Cx) void {
         const s = cx.state(State);
         const busy = self.busy;
-        const lines = self.lines;
         cx.render(ui.box(.{ .style = .{
             .direction = .row,
             .width = .{ .grow = 1 },
@@ -2094,12 +2133,13 @@ const ComposerInput = struct {
             .alignment = .{ .cross = .end },
         } }, .{
             ComposerProbe{},
-            TextArea{
+            WrapArea{
                 .key = "composer",
                 .placeholder = "Message Halo",
                 .bind = &s.draft,
-                .width = null,
-                .rows = lines,
+                .layout = &composer_layout,
+                .rows = 1,
+                .rows_max = 8,
                 .padding = 6,
                 .border_width = 0,
             },
@@ -2326,11 +2366,11 @@ const InstructionPanel = struct {
             }),
             note("Applies to this thread only. Added after your global instructions in Settings."),
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .padding = .{ .top = 10 } } }, .{
-                TextArea{
+                WrapArea{
                     .key = "thread-instruction",
-                    .placeholder = "For example: You are helping me learn Zig. Explain each idea with a tiny example.",
+                    .placeholder = "For example: Explain each idea with a tiny example.",
                     .bind = &s.instruction_draft,
-                    .width = null,
+                    .layout = &thread_instruction_layout,
                     .rows = 6,
                     .padding = 10,
                 },
@@ -2676,11 +2716,11 @@ const InstructionsPage = struct {
         const count = std.fmt.bufPrint(&count_buf, "{d} / {d}", .{ s.instructions.len, instruction_bytes_max }) catch "";
         cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 10 } }, .{
             note("Halo follows these in every thread. A thread's own instruction is added after them."),
-            TextArea{
+            WrapArea{
                 .key = "instructions",
-                .placeholder = "For example: Answer in plain, simple English. Keep replies short unless I ask for detail.",
+                .placeholder = "For example: Answer in plain, simple English.",
                 .bind = &s.instructions,
-                .width = null,
+                .layout = &instructions_layout,
                 .rows = 10,
                 .padding = 10,
             },
