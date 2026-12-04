@@ -1974,6 +1974,8 @@ fn ScrollArea(comptime Content: type) type {
         enabled: bool = true,
         anchor: ui.ScrollAnchor = .start,
         content_style: ui.Style = .{ .width = .{ .grow = 1 } },
+        /// Whether overflowing content makes room for the scrollbar.
+        reserve_room: bool = true,
 
         const Self = @This();
 
@@ -1984,7 +1986,7 @@ fn ScrollArea(comptime Content: type) type {
             outer.direction = .row;
             outer.gap = 0;
             outer.alignment = .start;
-            if (self.thumb.overflow) outer.padding.right += Thumb.room;
+            if (self.thumb.overflow and self.reserve_room) outer.padding.right += Thumb.room;
             var column = self.content_style;
             column.padding = .zero;
             column.width = .{ .grow = 1 };
@@ -2133,8 +2135,11 @@ const ChatView = struct {
         const empty = threads[s.active].conversation.count == 0;
         // The width text can use, for breaking words too long for a line.
         const area = window_width - if (s.sidebar_shown) sidebar_width + 1 else rail_width + 1;
-        const gutter: f32 = if (transcript_thumb.overflow) Thumb.room else 0;
-        text_width = @max(80, @min(chat_width_max, area - gutter) - 48 - 2);
+        // A wide window leaves the centred column clear of the scrollbar.
+        const reserve = area < chat_width_max + 2 * Thumb.room;
+        const gutter: f32 = if (transcript_thumb.overflow and reserve) Thumb.room else 0;
+        // The column is capped first; the scrollbar's room is padding inside it.
+        text_width = @max(80, @min(chat_width_max, area) - 48 - gutter - 2);
         cx.render(ui.box(.{ .style = .{
             .width = .{ .grow = 1 },
             .height = .{ .grow = 1 },
@@ -2145,6 +2150,7 @@ const ChatView = struct {
                 .content = .{},
                 .thumb = &transcript_thumb,
                 .gap = 24,
+                .reserve_room = reserve,
                 // An empty thread does not scroll, so no stray scrollbar shows.
                 .enabled = !empty,
                 .anchor = .end,
