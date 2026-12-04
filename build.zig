@@ -40,4 +40,14 @@ pub fn build(b: *std.Build) void {
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run Halo").dependOn(&run.step);
+
+    // A small tool that checks the HTTP client can reach OpenAI.
+    const netcheck = b.addExecutable(.{ .name = "halo-netcheck", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/netcheck.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zigai", .module = zigai.module("zigai") }},
+    }) });
+    const run_netcheck = b.addRunArtifact(netcheck);
+    b.step("netcheck", "Check that Halo can reach OpenAI").dependOn(&run_netcheck.step);
 }

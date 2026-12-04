@@ -19,6 +19,7 @@ const TextInput = components.TextInput;
 const TextArea = components.TextArea;
 const Modal = components.Modal;
 const Lucide = components.Lucide;
+const log = std.log.scoped(.halo);
 
 const version = "0.1.0";
 const system_prompt = "You are Halo, a helpful assistant. Keep answers clear and short.";
@@ -776,15 +777,21 @@ pub const SignIn = struct {
         openBrowser(gpa, io, sign_in.url) catch {};
 
         var callback = try waitForCallback(&server, io, &sign_in);
+        log.info("sign-in: callback received, exchanging the code", .{});
         defer callback.deinit(gpa);
         if (client_id == null) try dir.writeFile(io, .{ .sub_path = client_id_file, .data = callback.client_id });
         if (!postText(job, .finishing, "")) return error.Canceled;
 
         var transport: zigai.transport.StdTransport = .init(gpa, io);
         defer transport.deinit();
-        var creds = try sign_in.exchange(io, transport.transport(), &callback, .{});
+        var creds = sign_in.exchange(io, transport.transport(), &callback, .{}) catch |err| {
+            log.err("sign-in: exchange failed: {t}", .{err});
+            return err;
+        };
         defer creds.deinit(gpa);
+        log.info("sign-in: exchange done, saving", .{});
         try creds.save(gpa, io, dir, creds_file);
+        log.info("sign-in: saved", .{});
         _ = postText(job, .email, creds.email orelse "");
     }
 
