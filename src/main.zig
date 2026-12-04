@@ -26,6 +26,7 @@ const WrapLayout = @import("wrap_area.zig").Layout;
 var composer_layout: WrapLayout = .{};
 var instructions_layout: WrapLayout = .{};
 var thread_instruction_layout: WrapLayout = .{};
+var key_layout: WrapLayout = .{};
 
 const version = "0.1.0";
 const system_prompt = "You are Halo, a helpful assistant. Keep answers clear and short.";
@@ -37,6 +38,8 @@ const setting_bytes_max = 2048;
 const title_bytes_max = 64;
 
 const sidebar_width: f32 = 272;
+/// The strip that stands in for the sidebar while it is hidden.
+const rail_width: f32 = 48;
 const chat_width_max: f32 = 680;
 const selector_width: f32 = 440;
 const selector_height: f32 = 300;
@@ -48,6 +51,10 @@ const creds_file = "chatgpt-auth.json";
 
 /// Enter sends the message. Shift+Enter adds a new line.
 const Send = struct {};
+/// Ctrl+B (Cmd+B on macOS) shows or hides the sidebar.
+const ToggleSidebar = struct {};
+/// Ctrl+N (Cmd+N on macOS) starts a new thread.
+const NewThread = struct {};
 
 // ---------------------------------------------------------------- colours
 
@@ -63,6 +70,13 @@ const Palette = struct {
     danger: Color,
     sel: Color,
     hover: Color,
+    /// Dialogs. Dark lifts them off the black page, since a dark backdrop
+    /// over black does nothing.
+    modal: Color,
+    backdrop: Color,
+    /// Gooey draws scrollbars black, which vanish on Dark. Halo draws a
+    /// light thumb over them there.
+    thumb: ?Color,
 };
 
 fn hex(comptime value: u24) Color {
@@ -83,8 +97,11 @@ const light: Palette = .{
     .secondary = hex(0x525252),
     .muted = hex(0x737373),
     .danger = hex(0xb42318),
-    .sel = hex(0xe6e6e6),
-    .hover = hex(0xf3f3f3),
+    .sel = hex(0xe0e0e0),
+    .hover = hex(0xececec),
+    .modal = hex(0xffffff),
+    .backdrop = Color.rgba(0, 0, 0, 0.45),
+    .thumb = null,
 };
 
 /// White on black.
@@ -98,8 +115,11 @@ const dark: Palette = .{
     .secondary = hex(0xa3a3a3),
     .muted = hex(0x8a8a8a),
     .danger = hex(0xe5675f),
-    .sel = hex(0x2a2a2a),
-    .hover = hex(0x1b1b1b),
+    .sel = hex(0x303030),
+    .hover = hex(0x232323),
+    .modal = hex(0x161616),
+    .backdrop = Color.rgba(0, 0, 0, 0.6),
+    .thumb = hex(0x8a8a8a).withAlpha(0.55),
 };
 
 fn themeOf(p: *const Palette, font_size: u16) gooey.Theme {
@@ -135,6 +155,16 @@ var palette: *const Palette = &light;
 fn rgba(color: Color) ui.ColorToken {
     return .{ .rgba = color };
 }
+
+/// A text size relative to the Font size setting (Medium is 15).
+fn fs(comptime delta: i8) u16 {
+    const base: i32 = active_theme.font_size_base;
+    return @intCast(base + delta);
+}
+
+/// The window's size, from the last frame.
+var window_width: f32 = 1200;
+var window_height: f32 = 780;
 
 // ---------------------------------------------------------------- models
 
@@ -1431,6 +1461,10 @@ pub const State = struct {
         self.sidebar_shown = shown == 0;
     }
 
+    pub fn toggleSidebar(self: *State) void {
+        self.sidebar_shown = !self.sidebar_shown;
+    }
+
     /// Gooey cannot read the system appearance yet, so System uses Light.
     fn applyTheme(self: *State, effects: *Effects) void {
         palette = if (self.theme_mode == .dark) &dark else &light;
@@ -1619,6 +1653,8 @@ pub const App = gooey.App(State, render, .{
     .on_init = State.onInit,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
         .{ .keys = "enter", .action = ui.action(Send), .key_context = composer_context },
+        .{ .keys = "secondary-b", .action = ui.action(ToggleSidebar) },
+        .{ .keys = "secondary-n", .action = ui.action(NewThread) },
         .{
             .keys = "shift-enter",
             .action = ui.action(TextCommand),
@@ -1701,88 +1737,289 @@ const IconButton = struct {
 
 pub fn render(cx: *Cx) void {
     const s = cx.state(State);
-    cx.render(ui.box(.{ .style = .{
-        .direction = .row,
-        .width = .{ .grow = 1 },
-        .height = .{ .grow = 1 },
-        .background = rgba(palette.bg),
-    } }, .{
-        ui.when(s.sidebar_shown, sidebar),
+    const key: gooey.Key = .{ .name = "root" };
+    if (cx.bounds(cx.id(key))) |bounds| {
+        window_width = bounds.width;
+        window_height = bounds.height;
+    }
+    broken_len = 0;
+    cx.render(ui.box(.{
+        .key = key,
+        // Shortcuts that work wherever the focus is.
+        .actions = &.{
+            .{ .action = ui.action(ToggleSidebar), .handler = cx.on(State.toggleSidebar, .{}) },
+            .{ .action = ui.action(NewThread), .handler = cx.on(State.newThread, .{}) },
+        },
+        .style = .{
+            .direction = .row,
+            .width = .{ .grow = 1 },
+            .height = .{ .grow = 1 },
+            .background = rgba(palette.bg),
+        },
+    }, .{
+        if (s.sidebar_shown) Sidebar{} else null,
+        if (s.sidebar_shown) null else SidebarRail{},
         ChatView{},
         SettingsModal{},
         InstructionModal{},
     }));
 }
 
-fn sidebar(cx: *Cx) void {
-    const s = cx.state(State);
-    cx.render(ui.box(.{ .style = .{
-        .direction = .row,
-        .height = .{ .grow = 1 },
-    } }, .{
-        ui.box(.{ .style = .{
-            .width = .{ .fixed = sidebar_width },
+const icon_sidebar_open: Icon = .{ .svg = Lucide.panel_left_open, .tone = .secondary };
+const icon_new_thread: Icon = .{ .svg = Lucide.square_pen, .tone = .secondary };
+const icon_settings: Icon = .{ .svg = Lucide.settings, .tone = .secondary };
+
+/// Stands in for the hidden sidebar, so its actions stay in reach.
+const SidebarRail = struct {
+    pub fn render(_: SidebarRail, cx: *Cx) void {
+        cx.render(ui.box(.{ .style = .{
+            .direction = .row,
             .height = .{ .grow = 1 },
-            .padding = .all(12),
-            .gap = 8,
         } }, .{
             ui.box(.{ .style = .{
-                .direction = .row,
-                .width = .{ .grow = 1 },
-                .gap = 4,
-                .alignment = .center_cross,
-                .padding = .{ .left = 6 },
+                .width = .{ .fixed = rail_width },
+                .height = .{ .grow = 1 },
+                .padding = .symmetric(10, 12),
+                .gap = 6,
+                .alignment = .{ .cross = .center },
             } }, .{
-                iconBox(&icon_search, 16),
-                TextInput{
-                    .key = "search",
-                    .placeholder = "Search threads",
-                    .bind = &s.search,
-                    .width = null,
-                    .padding = 6,
-                    .border_width = 0,
-                    .accessible_name = "Search threads",
+                IconButton{
+                    .key = "show-sidebar",
+                    .icon = &icon_sidebar_open,
+                    .on_click = cx.on(State.toggleSidebar, .{}),
+                    .label = "Show sidebar",
                 },
                 IconButton{
                     .key = "new-thread",
-                    .icon = &icon_plus,
+                    .icon = &icon_new_thread,
                     .on_click = cx.on(State.newThread, .{}),
                     .label = "New thread",
                 },
+                ui.box(.{ .style = .{ .height = .{ .grow = 1 } } }, .{}),
+                IconButton{
+                    .key = "settings",
+                    .icon = &icon_settings,
+                    .on_click = cx.on(State.openSettings, .{}),
+                    .label = "Open settings",
+                },
             }),
-            ui.box(.{ .style = .{ .padding = .{ .left = 10, .top = 8, .bottom = 2 } } }, .{
-                ui.text("Today", .{ .size = 12, .color = rgba(palette.muted), .weight = .semibold }),
-            }),
-            ui.box(.{ .key = .{ .name = "threads" }, .style = .{
-                .width = .{ .grow = 1 },
+            ui.box(.{ .style = .{
+                .width = .{ .fixed = 1 },
                 .height = .{ .grow = 1 },
-                .gap = 4,
-                .scroll = .{ .y = true },
-            } }, .{ThreadList{}}),
-            ProfilePill{},
-        }),
-        ui.box(.{ .style = .{
-            .width = .{ .fixed = 1 },
+                .background = rgba(palette.border),
+            } }, .{}),
+        }));
+    }
+};
+
+const Sidebar = struct {
+    pub fn render(_: Sidebar, cx: *Cx) void {
+        const s = cx.state(State);
+        const query = std.mem.trim(u8, s.search, " ");
+        const matches = matchCount(query);
+        cx.render(ui.box(.{ .style = .{
+            .direction = .row,
             .height = .{ .grow = 1 },
-            .background = rgba(palette.border),
-        } }, .{}),
-    }));
+        } }, .{
+            ui.box(.{ .style = .{
+                .width = .{ .fixed = sidebar_width },
+                .height = .{ .grow = 1 },
+                .padding = .all(12),
+                .gap = 8,
+            } }, .{
+                ui.box(.{ .style = .{
+                    .direction = .row,
+                    .width = .{ .grow = 1 },
+                    .gap = 4,
+                    .alignment = .center_cross,
+                } }, .{
+                    // The icon sits inside the field, on its background.
+                    ui.box(.{ .style = .{
+                        .direction = .row,
+                        .width = .{ .grow = 1 },
+                        .padding = .{ .left = 10 },
+                        .gap = 2,
+                        .alignment = .center_cross,
+                        .background = .surface,
+                        .corner_radius = .all(active_theme.radius_md),
+                    } }, .{
+                        iconBox(&icon_search, 15),
+                        TextInput{
+                            .key = "search",
+                            .placeholder = "Search threads",
+                            .bind = &s.search,
+                            .width = null,
+                            .padding = 6,
+                            .border_width = 0,
+                            .accessible_name = "Search threads",
+                        },
+                    }),
+                    IconButton{
+                        .key = "new-thread",
+                        .icon = &icon_plus,
+                        .on_click = cx.on(State.newThread, .{}),
+                        .label = "New thread",
+                    },
+                }),
+                if (matches > 0) ui.box(.{ .style = .{ .padding = .{ .left = 10, .top = 8, .bottom = 2 } } }, .{
+                    ui.text("Today", .{ .size = fs(-3), .color = rgba(palette.muted), .weight = .semibold }),
+                }) else null,
+                if (matches == 0) ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .padding = .{ .left = 10, .right = 10, .top = 8 } } }, .{
+                    note("No threads match your search."),
+                }) else null,
+                ScrollArea(ThreadList){
+                    .key = "threads",
+                    .content = .{ .query = query },
+                    .thumb = &thread_thumb,
+                    .gap = 4,
+                },
+                ProfilePill{},
+            }),
+            ui.box(.{ .style = .{
+                .width = .{ .fixed = 1 },
+                .height = .{ .grow = 1 },
+                .background = rgba(palette.border),
+            } }, .{}),
+        }));
+    }
+};
+
+fn matchCount(query: []const u8) u32 {
+    var count: u32 = 0;
+    for (threads[0..thread_count]) |*thread| {
+        if (query.len == 0 or containsIgnoreCase(thread.title(), query)) count += 1;
+    }
+    return count;
 }
 
 const ThreadList = struct {
-    pub fn render(_: ThreadList, cx: *Cx) void {
+    query: []const u8,
+
+    pub fn render(self: ThreadList, cx: *Cx) void {
         const s = cx.state(State);
-        const query = std.mem.trim(u8, s.search, " ");
         var index = thread_count;
         // Newest first.
         while (index > 0) {
             index -= 1;
             const thread = &threads[index];
-            if (query.len > 0 and !containsIgnoreCase(thread.title(), query)) continue;
+            if (self.query.len > 0 and !containsIgnoreCase(thread.title(), self.query)) continue;
             cx.render(ThreadRow{ .index = index, .active = index == s.active });
         }
     }
 };
+
+// ---------------------------------------------------------------- scrolling
+
+var thread_thumb: Thumb = .{};
+var transcript_thumb: Thumb = .{};
+var popover_thumb: Thumb = .{};
+var models_thumb: Thumb = .{};
+var page_thumb: Thumb = .{};
+
+/// A scroll area's scrollbar, as Halo sees it. Gooey's thumb is black, so
+/// on Dark it cannot be seen; Halo draws a light one over it there.
+///
+/// Gooey does not report how tall scrolled content is, and hit bounds are
+/// clipped to the view, so the paint pass measures it: a probe beside the
+/// content records its top and height, then the thumb is drawn from that.
+const Thumb = struct {
+    content_y: f32 = 0,
+    content_height: f32 = 0,
+    /// The content's own padding, outside the probe.
+    padding_top: f32 = 0,
+    padding_y: f32 = 0,
+    /// Whether the content was taller than the view when last painted.
+    overflow: bool = false,
+
+    const room: f32 = 10;
+
+    fn probe(self: *const Thumb, painter: *ui.Painter) void {
+        const thumb = @constCast(self);
+        thumb.content_y = painter.bounds.y;
+        thumb.content_height = painter.bounds.height;
+    }
+
+    /// Painted just right of the scroll area, after Gooey's bar, with the
+    /// view's height. Mirrors Gooey's scrollbar geometry.
+    fn paint(self: *const Thumb, painter: *ui.Painter) void {
+        const thumb = @constCast(self);
+        const view = painter.bounds;
+        const content = self.content_height + self.padding_y;
+        const offset_max = content - view.height;
+        thumb.overflow = offset_max >= 0.5 and view.height > 4;
+        if (!thumb.overflow) return;
+        const color = palette.thumb orelse return;
+        const track = view.height - 4;
+        const length = @min(track, @max(30, track * view.height / content));
+        const offset = view.y - (self.content_y - self.padding_top);
+        const fraction = std.math.clamp(offset / offset_max, 0, 1);
+        const rect: ui.Rect = .{
+            .x = view.x - room,
+            .y = view.y + 2 + (track - length) * fraction,
+            .width = 8,
+            .height = length,
+        };
+        painter.quad(.{ .bounds = rect, .fill = color, .border = .none, .corners = .all(4), .blur = 0 });
+    }
+};
+
+/// A vertical scroll area. Its content gets room on the right for the
+/// scrollbar when it overflows, so rows are not cut by the bar.
+fn ScrollArea(comptime Content: type) type {
+    return struct {
+        key: []const u8,
+        content: Content,
+        thumb: *Thumb,
+        gap: f32 = 0,
+        enabled: bool = true,
+        anchor: ui.ScrollAnchor = .start,
+        content_style: ui.Style = .{ .width = .{ .grow = 1 } },
+
+        const Self = @This();
+
+        pub fn render(self: Self, cx: *Cx) void {
+            if (!self.enabled) self.thumb.overflow = false;
+            // The content box holds a probe and a column with the content.
+            var outer = self.content_style;
+            outer.direction = .row;
+            outer.gap = 0;
+            outer.alignment = .start;
+            if (self.thumb.overflow) outer.padding.right += Thumb.room;
+            var column = self.content_style;
+            column.padding = .zero;
+            column.width = .{ .grow = 1 };
+            column.width_max = null;
+            column.gap = self.gap;
+            self.thumb.padding_top = outer.padding.top;
+            self.thumb.padding_y = outer.padding.top + outer.padding.bottom;
+            cx.render(ui.box(.{ .key = .{ .name = self.key }, .style = .{
+                .direction = .row,
+                .width = .{ .grow = 1 },
+                .height = .{ .grow = 1 },
+            } }, .{
+                ui.box(.{ .key = .{ .name = "scroll" }, .style = .{
+                    .width = .{ .grow = 1 },
+                    .height = .{ .grow = 1 },
+                    .alignment = .{ .cross = .center },
+                    .scroll = if (self.enabled) .{ .y = true, .anchor = self.anchor } else null,
+                } }, .{
+                    ui.box(.{ .style = outer }, .{
+                        ui.paint(Thumb, self.thumb, Thumb.probe, .{
+                            .width = .{ .fixed = 0 },
+                            .height = .{ .grow = 1 },
+                        }),
+                        ui.box(.{ .style = column }, .{self.content}),
+                    }),
+                }),
+                // Paints after the scroll area, so it lands on top of its bar.
+                if (self.enabled) ui.paint(Thumb, self.thumb, Thumb.paint, .{
+                    .width = .{ .fixed = 0 },
+                    .height = .{ .grow = 1 },
+                }) else null,
+            }));
+        }
+    };
+}
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len > haystack.len) return false;
@@ -1819,7 +2056,7 @@ const ThreadRow = struct {
         }, .{
             ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{
                 ui.text(threads[self.index].title(), .{
-                    .size = 14,
+                    .size = fs(-1),
                     .color = rgba(if (self.active) palette.text else palette.secondary),
                     .overflow = .ellipsis,
                 }),
@@ -1842,6 +2079,7 @@ const ProfilePill = struct {
         const hovered = cx.hovered(cx.id(key));
         const email = s.email.get();
         const name = if (s.auth == .signed_in) email orelse "ChatGPT account" else "Halo";
+        const size = fs(-2);
         cx.render(ui.box(.{
             .key = key,
             .on_click = cx.on(State.openSettings, .{}),
@@ -1864,11 +2102,11 @@ const ProfilePill = struct {
                 .background = rgba(palette.primary),
                 .alignment = .center,
             } }, .{
-                ui.text(initialOf(name), .{ .size = 13, .weight = .semibold, .color = rgba(palette.bg) }),
+                ui.text(initialOf(name), .{ .size = size, .weight = .semibold, .color = rgba(palette.bg) }),
             }),
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 2 } }, .{
-                ui.text(name, .{ .size = 13, .weight = .semibold, .color = rgba(palette.text), .overflow = .ellipsis }),
-                ui.text("Settings", .{ .size = 12, .color = rgba(palette.muted) }),
+                ui.text(name, .{ .size = size, .weight = .semibold, .color = rgba(palette.text), .overflow = .ellipsis }),
+                ui.text("Settings", .{ .size = fs(-3), .color = rgba(palette.muted) }),
             }),
         }));
     }
@@ -1893,30 +2131,31 @@ const ChatView = struct {
     pub fn render(_: ChatView, cx: *Cx) void {
         const s = cx.state(State);
         const empty = threads[s.active].conversation.count == 0;
+        // The width text can use, for breaking words too long for a line.
+        const area = window_width - if (s.sidebar_shown) sidebar_width + 1 else rail_width + 1;
+        const gutter: f32 = if (transcript_thumb.overflow) Thumb.room else 0;
+        text_width = @max(80, @min(chat_width_max, area - gutter) - 48 - 2);
         cx.render(ui.box(.{ .style = .{
             .width = .{ .grow = 1 },
             .height = .{ .grow = 1 },
             .alignment = .{ .cross = .center },
         } }, .{
-            ui.box(.{
-                .key = .{ .name = "transcript" },
-                .style = .{
-                    .width = .{ .grow = 1 },
-                    .height = .{ .grow = 1 },
-                    .alignment = .{ .cross = .center },
-                    // An empty thread does not scroll, so no stray scrollbar shows.
-                    .scroll = if (empty) null else .{ .y = true, .anchor = .end },
-                },
-            }, .{
-                ui.box(.{ .style = .{
+            ScrollArea(Transcript){
+                .key = "transcript",
+                .content = .{},
+                .thumb = &transcript_thumb,
+                .gap = 24,
+                // An empty thread does not scroll, so no stray scrollbar shows.
+                .enabled = !empty,
+                .anchor = .end,
+                .content_style = .{
                     .width = .{ .grow = 1 },
                     .width_max = chat_width_max,
                     .height = if (empty) .{ .grow = 1 } else .fit,
                     .padding = .{ .left = 24, .right = 24, .top = 32, .bottom = 16 },
-                    .gap = 24,
                     .alignment = if (empty) .center else .start,
-                } }, .{Transcript{}}),
-            }),
+                },
+            },
             ui.when(s.status_len > 0, statusLine),
             Composer{},
         }));
@@ -1930,7 +2169,7 @@ fn statusLine(cx: *Cx) void {
         .width_max = chat_width_max,
         .padding = .symmetric(24, 4),
     } }, .{
-        ui.text(s.status(), .{ .size = 13, .color = rgba(palette.danger), .wrap = .words }),
+        ui.text(s.status(), .{ .size = fs(-2), .color = rgba(palette.danger), .wrap = .words }),
     }));
 }
 
@@ -1941,7 +2180,15 @@ const Transcript = struct {
         const conversation = &thread.conversation;
         if (conversation.count == 0) {
             const prompt = if (s.canSend()) "How can I help?" else "Sign in with ChatGPT or add an API key in Settings.";
-            cx.render(ui.text(prompt, .{ .size = 22, .weight = .semibold, .color = rgba(palette.secondary) }));
+            cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{
+                ui.text(prompt, .{
+                    .size = fs(7),
+                    .weight = .semibold,
+                    .color = rgba(palette.secondary),
+                    .wrap = .words,
+                    .alignment = .center,
+                }),
+            }));
             return;
         }
         for (conversation.entries[0..conversation.count], 0..) |entry, index| {
@@ -1986,10 +2233,16 @@ const Message = struct {
     body: []const u8,
     index: u32,
 
+    /// The user bubble's left margin and inner padding.
+    const bubble_inset: f32 = 80 + 28;
+
     pub fn render(self: Message, cx: *Cx) void {
-        const size = cx.theme().font_size_base;
-        const text = ui.text(self.body, .{ .size = size, .color = rgba(palette.text), .wrap = .words });
-        if (self.entry.role == .assistant) {
+        const size = fs(0);
+        const user = self.entry.role == .user;
+        const width = if (user) text_width - bubble_inset else text_width;
+        const body = breakLongWords(cx, self.body, size, width);
+        const text = ui.text(body, .{ .size = size, .color = rgba(palette.text), .wrap = .words });
+        if (!user) {
             cx.render(ui.box(.{ .key = .{ .index = self.index }, .style = .{ .width = .{ .grow = 1 } } }, .{text}));
             return;
         }
@@ -2008,6 +2261,68 @@ const Message = struct {
     }
 };
 
+/// The width message text can use. ChatView sets it each frame.
+var text_width: f32 = 600;
+/// Message text with breaks added, rebuilt each frame.
+var broken_bytes: [text_bytes_max + 4096]u8 = undefined;
+var broken_len: usize = 0;
+
+/// Gooey wraps text only at spaces, so a word wider than the line, such as
+/// a long link, would run past the edge. This breaks such words where they
+/// reach the edge. Returns `text` itself when no word needs it.
+fn breakLongWords(cx: *Cx, text: []const u8, size: u16, width: f32) []const u8 {
+    std.debug.assert(width > 0);
+    // No character is much wider than the font size, so a word with fewer
+    // characters than this always fits and needs no measuring.
+    const fit: usize = @intFromFloat(@max(1, width / @as(f32, @floatFromInt(size))));
+    if (longestWord(text) <= fit) return text;
+    const out = broken_bytes[broken_len..];
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        var end = index;
+        while (end < text.len and text[end] != ' ' and text[end] != '\n') end += 1;
+        if (end == index) end += 1;
+        const long = end - index > fit and textWidth(cx, text[index..end], size) > width;
+        var line: f32 = 0;
+        var cut = index;
+        while (cut < end) {
+            const next = @min(end, cut + (std.unicode.utf8ByteSequenceLength(text[cut]) catch 1));
+            if (long) {
+                const advance = textWidth(cx, text[cut..next], size);
+                if (line > 0 and line + advance > width) {
+                    if (len == out.len) return text;
+                    out[len] = '\n';
+                    len += 1;
+                    line = 0;
+                }
+                line += advance;
+            }
+            if (len + (next - cut) > out.len) return text;
+            @memcpy(out[len..][0 .. next - cut], text[cut..next]);
+            len += next - cut;
+            cut = next;
+        }
+        index = end;
+    }
+    broken_len += len;
+    return out[0..len];
+}
+
+fn longestWord(text: []const u8) usize {
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (text) |byte| {
+        run = if (byte == ' ' or byte == '\n') 0 else run + 1;
+        longest = @max(longest, run);
+    }
+    return longest;
+}
+
+fn textWidth(cx: *Cx, text: []const u8, size: u16) f32 {
+    return cx.measureText(text, .{ .size = size }, 1_000_000).width;
+}
+
 const still_thinking_ns = 8 * std.time.ns_per_s;
 
 /// Muted "Thinking" text that gently pulses until the first words arrive.
@@ -2023,7 +2338,7 @@ const Thinking = struct {
         const wave: f32 = @floatCast(0.5 + 0.5 * @sin(seconds * std.math.tau / 1.6));
         cx.requestRenderAfter(33);
         cx.render(ui.text(if (waited > still_thinking_ns) "Still thinking" else "Thinking", .{
-            .size = cx.theme().font_size_base,
+            .size = fs(0),
             .color = rgba(palette.muted.withAlpha(0.45 + 0.55 * wave)),
         }));
     }
@@ -2034,13 +2349,20 @@ const FailedNote = struct {
     text: []const u8,
 
     pub fn render(self: FailedNote, cx: *Cx) void {
+        // Left-aligned with Retry at the end, whatever the error's length.
         cx.render(ui.box(.{ .style = .{
             .direction = .row,
             .width = .{ .grow = 1 },
             .gap = 10,
-            .alignment = .{ .main = .end, .cross = .center },
+            .alignment = .{ .cross = .center },
         } }, .{
-            ui.text(self.text, .{ .size = 13, .color = rgba(palette.danger), .wrap = .words }),
+            ui.box(.{ .style = .{ .width = .{ .grow = 1 } } }, .{
+                ui.text(breakLongWords(cx, self.text, fs(-2), text_width - 72), .{
+                    .size = fs(-2),
+                    .color = rgba(palette.danger),
+                    .wrap = .words,
+                }),
+            }),
             RetryLink{},
         }));
     }
@@ -2061,7 +2383,7 @@ const RetryLink = struct {
             },
             .a11y = .{ .role = .button, .label = "Retry" },
         }, .{
-            ui.text("Retry", .{ .size = 13, .weight = .semibold, .color = rgba(palette.text) }),
+            ui.text("Retry", .{ .size = fs(-2), .weight = .semibold, .color = rgba(palette.text) }),
         }));
     }
 };
@@ -2190,7 +2512,9 @@ const FileChip = struct {
     removable: bool,
 
     pub fn render(self: FileChip, cx: *Cx) void {
-        cx.render(ui.box(.{ .key = .{ .index = self.index }, .style = .{
+        const key: gooey.Key = .{ .index = self.index };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{ .key = key, .style = .{
             .direction = .row,
             .padding = .{ .left = 8, .right = if (self.removable) 2 else 8, .top = 3, .bottom = 3 },
             .gap = 6,
@@ -2198,9 +2522,13 @@ const FileChip = struct {
             .corner_radius = .all(8),
             .border = .{ .width = 1, .color = rgba(palette.border) },
             .background = rgba(palette.bg),
-        } }, .{
+        }, .a11y = .{ .role = .group, .label = self.attachment.path() } }, .{
             iconBox(if (self.attachment.kind == .image) &icon_image_muted else &icon_file_muted, 14),
-            ui.text(self.attachment.name(), .{ .size = 13, .color = rgba(palette.secondary) }),
+            // Long names are cut short; the full path shows on hover.
+            ui.box(.{ .style = .{ .width_max = 180 } }, .{
+                ui.text(self.attachment.name(), .{ .size = fs(-2), .color = rgba(palette.secondary), .overflow = .ellipsis }),
+            }),
+            if (hovered) PathTip{ .path = self.attachment.path() } else null,
             if (self.removable) IconButton{
                 .key = "remove",
                 .icon = &icon_remove,
@@ -2212,7 +2540,43 @@ const FileChip = struct {
     }
 };
 
-const plus_menu_height: f32 = 124;
+/// A file's full path, shown above its chip on hover.
+const PathTip = struct {
+    path: []const u8,
+
+    const height: f32 = 26;
+
+    pub fn render(self: PathTip, cx: *Cx) void {
+        cx.render(ui.box(.{
+            .layer = .{
+                .kind = .tooltip,
+                .anchor = .{ .parent = .{ .y = -(height + 6) } },
+                .clip = .escape,
+            },
+            .style = .{
+                .height = .{ .fixed = height },
+                .width_max = 480,
+                .padding = .symmetric(8, 0),
+                .alignment = .center_cross,
+                .background = rgba(palette.modal),
+                .border = .{ .width = 1, .color = rgba(palette.border) },
+                .corner_radius = .all(6),
+                .pointer_events = .none,
+            },
+        }, .{
+            ui.text(self.path, .{ .size = fs(-3), .color = rgba(palette.secondary), .overflow = .ellipsis }),
+        }));
+    }
+};
+
+/// Plus menu rows have one height, so the menu's padding stays even.
+fn menuRowHeight() f32 {
+    return @floatFromInt(fs(-2) + 19);
+}
+
+fn plusMenuHeight() f32 {
+    return 6 * 2 + 3 * menuRowHeight() + 2 * 4;
+}
 
 /// The plus button under the composer and its menu, which opens upward.
 const PlusButton = struct {
@@ -2246,13 +2610,13 @@ const PlusMenu = struct {
             .key = .{ .name = "plus-menu" },
             .layer = .{
                 .kind = .popover,
-                .anchor = .{ .parent = .{ .y = -(plus_menu_height + 8) } },
+                .anchor = .{ .parent = .{ .y = -(plusMenuHeight() + 8) } },
                 .clip = .escape,
             },
             .on_click = cx.on(State.keepOpen, .{}),
             .style = .{
                 .width = .{ .fixed = 200 },
-                .height = .{ .fixed = plus_menu_height },
+                .height = .{ .fixed = plusMenuHeight() },
                 .padding = .all(6),
                 .gap = 4,
                 .background = rgba(palette.bg),
@@ -2283,7 +2647,8 @@ const MenuRow = struct {
             .style = .{
                 .direction = .row,
                 .width = .{ .grow = 1 },
-                .padding = .symmetric(8, 7),
+                .height = .{ .fixed = menuRowHeight() },
+                .padding = .symmetric(8, 0),
                 .gap = 10,
                 .alignment = .center_cross,
                 .corner_radius = .all(6),
@@ -2293,7 +2658,7 @@ const MenuRow = struct {
             .a11y = .{ .role = .menuitem, .label = self.label },
         }, .{
             iconBox(self.icon, 16),
-            ui.text(self.label, .{ .size = 13, .color = rgba(if (hovered) palette.text else palette.secondary) }),
+            ui.text(self.label, .{ .size = fs(-2), .color = rgba(if (hovered) palette.text else palette.secondary) }),
         }));
     }
 };
@@ -2318,7 +2683,7 @@ const InstructionChip = struct {
             .a11y = .{ .role = .button, .label = "Edit this thread's instruction" },
         }, .{
             iconBox(&icon_note_muted, 14),
-            ui.text("Instruction", .{ .size = 13, .color = rgba(palette.muted) }),
+            ui.text("Instruction", .{ .size = fs(-2), .color = rgba(palette.muted) }),
         }));
     }
 };
@@ -2331,10 +2696,10 @@ const InstructionModal = struct {
             .open = s.instruction_open,
             .child = .{},
             .on_close = cx.on(State.closeInstruction, .{}),
-            .backdrop = Color.rgba(0, 0, 0, 0.45),
-            .content_max_width = 520,
+            .backdrop = palette.backdrop,
+            .content_max_width = instructionWidth(),
             .content_padding = 0,
-            .content_background = palette.bg,
+            .content_background = palette.modal,
             .content_corner_radius = 14,
             .accessible_name = "Thread instruction",
         });
@@ -2345,7 +2710,7 @@ const InstructionPanel = struct {
     pub fn render(_: InstructionPanel, cx: *Cx) void {
         const s = cx.state(State);
         cx.render(ui.box(.{ .style = .{
-            .width = .{ .fixed = 520 },
+            .width = .{ .fixed = instructionWidth() },
             .padding = .symmetric(22, 20),
             .gap = 6,
             .border = .{ .width = 1, .color = rgba(palette.border) },
@@ -2356,7 +2721,7 @@ const InstructionPanel = struct {
                 .width = .{ .grow = 1 },
                 .alignment = .{ .main = .space_between, .cross = .center },
             } }, .{
-                ui.text("Thread instruction", .{ .size = 16, .weight = .semibold, .color = rgba(palette.text) }),
+                ui.text("Thread instruction", .{ .size = fs(3), .weight = .semibold, .color = rgba(palette.text) }),
                 IconButton{
                     .key = "close",
                     .icon = &icon_close,
@@ -2382,10 +2747,9 @@ const InstructionPanel = struct {
                 .gap = 8,
                 .alignment = .{ .main = .end },
             } }, .{
-                Button{
+                QuietButton{
                     .key = "cancel",
                     .label = "Cancel",
-                    .variant = .secondary,
                     .on_click = cx.on(State.closeInstruction, .{}),
                 },
                 Button{
@@ -2402,7 +2766,15 @@ const ModelSelector = struct {
     pub fn render(_: ModelSelector, cx: *Cx) void {
         const s = cx.state(State);
         const key: gooey.Key = .{ .name = "selector" };
-        const hovered = cx.hovered(cx.id(key));
+        const id = cx.id(key);
+        const hovered = cx.hovered(id);
+        // Keep the popover inside the window when the selector is far right.
+        var shift: f32 = 0;
+        if (cx.bounds(id)) |bounds| {
+            const overhang = bounds.x + selector_width - (window_width - 8);
+            if (overhang > 0) shift = -@min(overhang, bounds.x - 8);
+        }
+        const size = fs(-2);
         cx.render(ui.box(.{
             .key = key,
             .on_click = cx.on(State.toggleSelector, .{}),
@@ -2418,23 +2790,31 @@ const ModelSelector = struct {
             },
             .a11y = .{ .role = .button, .label = "Model and effort", .expanded = s.selector_open, .has_popup = true },
         }, .{
-            ui.text(s.modelName(), .{ .size = 13, .weight = .semibold, .color = rgba(palette.secondary) }),
-            ui.text(efforts[s.effort].name, .{ .size = 13, .color = rgba(palette.muted) }),
+            // Leaves room on the row for the plus button, effort and the
+            // Instruction chip, even in a narrow window.
+            ui.box(.{ .style = .{ .width_max = std.math.clamp(text_width - 240, 80, 200) } }, .{
+                ui.text(s.modelName(), .{ .size = size, .weight = .semibold, .color = rgba(palette.secondary), .overflow = .ellipsis }),
+            }),
+            ui.text(efforts[s.effort].name, .{ .size = size, .color = rgba(palette.muted) }),
             iconBox(&icon_chevron, 14),
-            if (s.selector_open) SelectorPopover{} else null,
+            if (s.selector_open) SelectorPopover{ .shift = shift } else null,
         }));
     }
 };
 
 /// Opens upward from the selector: Model on the left, Effort on the right.
 const SelectorPopover = struct {
-    pub fn render(_: SelectorPopover, cx: *Cx) void {
+    shift: f32,
+
+    const effort_width: f32 = 200;
+
+    pub fn render(self: SelectorPopover, cx: *Cx) void {
         const s = cx.state(State);
         cx.render(ui.box(.{
             .key = .{ .name = "popover" },
             .layer = .{
                 .kind = .popover,
-                .anchor = .{ .parent = .{ .y = -(selector_height + 8) } },
+                .anchor = .{ .parent = .{ .x = self.shift, .y = -(selector_height + 8) } },
                 .clip = .escape,
             },
             .on_click = cx.on(State.keepOpen, .{}),
@@ -2448,21 +2828,27 @@ const SelectorPopover = struct {
                 .shadow = .{ .blur = 24, .offset_y = 8 },
             },
         }, .{
-            ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 }, .padding = .all(6), .gap = 4 } }, .{
+            // Fixed widths: a long model name is cut short, not pushing Effort out.
+            ui.box(.{ .style = .{
+                .width = .{ .fixed = selector_width - effort_width - 1 },
+                .height = .{ .grow = 1 },
+                .padding = .all(6),
+                .gap = 4,
+            } }, .{
                 PaneTitle{ .title = "Model" },
-                ui.box(.{ .key = .{ .name = "models" }, .style = .{
-                    .width = .{ .grow = 1 },
-                    .height = .{ .grow = 1 },
+                ScrollArea(ModelRows){
+                    .key = "models",
+                    .content = .{ .selected = s.modelIndex() },
+                    .thumb = &popover_thumb,
                     .gap = 4,
-                    .scroll = .{ .y = true },
-                } }, .{ModelRows{ .selected = s.modelIndex() }}),
+                },
             }),
             ui.box(.{ .style = .{
                 .width = .{ .fixed = 1 },
                 .height = .{ .grow = 1 },
                 .background = rgba(palette.border),
             } }, .{}),
-            ui.box(.{ .style = .{ .width = .{ .fixed = 200 }, .height = .{ .grow = 1 }, .padding = .all(6), .gap = 4 } }, .{
+            ui.box(.{ .style = .{ .width = .{ .fixed = effort_width }, .height = .{ .grow = 1 }, .padding = .all(6), .gap = 4 } }, .{
                 PaneTitle{ .title = "Effort" },
                 EffortRows{ .selected = s.effort },
             }),
@@ -2475,7 +2861,7 @@ const PaneTitle = struct {
 
     pub fn render(self: PaneTitle, cx: *Cx) void {
         cx.render(ui.box(.{ .style = .{ .padding = .symmetric(10, 6) } }, .{
-            ui.text(self.title, .{ .size = 12, .weight = .semibold, .color = rgba(palette.muted) }),
+            ui.text(self.title, .{ .size = fs(-3), .weight = .semibold, .color = rgba(palette.muted) }),
         }));
     }
 };
@@ -2538,8 +2924,11 @@ const PickRow = struct {
             },
             .a11y = .{ .role = .option, .label = self.label, .selected = self.selected },
         }, .{
-            ui.text(self.label, .{ .size = 14, .color = rgba(palette.text) }),
-            if (self.hint) |hint| ui.text(hint, .{ .size = 13, .color = rgba(palette.muted) }) else null,
+            // Rows without a hint cut a long label short instead of overflowing.
+            ui.box(.{ .style = .{ .width = if (self.hint == null) .{ .grow = 1 } else .fit } }, .{
+                ui.text(self.label, .{ .size = fs(-1), .color = rgba(palette.text), .overflow = .ellipsis }),
+            }),
+            if (self.hint) |hint| ui.text(hint, .{ .size = fs(-2), .color = rgba(palette.muted) }) else null,
         }));
     }
 };
@@ -2554,10 +2943,10 @@ const SettingsModal = struct {
             .open = s.settings_open,
             .child = .{},
             .on_close = cx.on(State.closeSettings, .{}),
-            .backdrop = Color.rgba(0, 0, 0, 0.45),
-            .content_max_width = 760,
+            .backdrop = palette.backdrop,
+            .content_max_width = settingsWidth(),
             .content_padding = 0,
-            .content_background = palette.bg,
+            .content_background = palette.modal,
             .content_corner_radius = 14,
             .accessible_name = "Settings",
         });
@@ -2573,25 +2962,46 @@ const pages = [_]struct { page: Page, name: []const u8 }{
     .{ .page = .about, .name = "About" },
 };
 
+/// The space kept between a dialog and the window's edges.
+const modal_margin: f32 = 16;
+/// Both Settings titles sit in a row this tall, so they line up.
+const title_row_height: f32 = 28;
+
+/// Dialogs are never wider than the window.
+fn settingsWidth() f32 {
+    return @min(760, window_width - modal_margin * 2);
+}
+
+fn instructionWidth() f32 {
+    return @min(520, window_width - modal_margin * 2);
+}
+
 const SettingsPanel = struct {
     pub fn render(_: SettingsPanel, cx: *Cx) void {
         const s = cx.state(State);
+        const title_size = fs(3);
         cx.render(ui.box(.{ .style = .{
             .direction = .row,
-            .width = .{ .fixed = 760 },
-            .height = .{ .fixed = 520 },
+            // Never larger than the window; the page scrolls instead.
+            .width = .{ .fixed = settingsWidth() },
+            .height = .{ .fixed = @min(520, window_height - modal_margin * 2) },
             .border = .{ .width = 1, .color = rgba(palette.border) },
             .corner_radius = .all(14),
         } }, .{
             ui.box(.{ .style = .{
                 .width = .{ .fixed = 200 },
                 .height = .{ .grow = 1 },
-                .padding = .all(12),
+                .padding = .{ .left = 12, .right = 12, .top = 24, .bottom = 12 },
                 .gap = 4,
             } }, .{
-                ui.box(.{ .style = .{ .padding = .{ .left = 10, .top = 6, .bottom = 10 } } }, .{
-                    ui.text("Settings", .{ .size = 16, .weight = .semibold, .color = rgba(palette.text) }),
+                ui.box(.{ .style = .{
+                    .height = .{ .fixed = title_row_height },
+                    .padding = .{ .left = 10 },
+                    .alignment = .{ .main = .center },
+                } }, .{
+                    ui.text("Settings", .{ .size = title_size, .weight = .semibold, .color = rgba(palette.text) }),
                 }),
+                ui.box(.{ .style = .{ .height = .{ .fixed = 12 } } }, .{}),
                 NavRows{ .current = s.page },
             }),
             ui.box(.{ .style = .{
@@ -2602,15 +3012,17 @@ const SettingsPanel = struct {
             ui.box(.{ .style = .{
                 .width = .{ .grow = 1 },
                 .height = .{ .grow = 1 },
-                .padding = .all(24),
-                .gap = 20,
+                .padding = .{ .left = 24, .top = 24, .right = 14, .bottom = 4 },
+                .gap = 16,
             } }, .{
                 ui.box(.{ .style = .{
                     .direction = .row,
                     .width = .{ .grow = 1 },
+                    .height = .{ .fixed = title_row_height },
+                    .padding = .{ .right = 10 },
                     .alignment = .{ .main = .space_between, .cross = .center },
                 } }, .{
-                    ui.text(pageName(s.page), .{ .size = 18, .weight = .semibold, .color = rgba(palette.text) }),
+                    ui.text(pageName(s.page), .{ .size = title_size, .weight = .semibold, .color = rgba(palette.text) }),
                     IconButton{
                         .key = "close",
                         .icon = &icon_close,
@@ -2618,7 +3030,18 @@ const SettingsPanel = struct {
                         .label = "Close settings",
                     },
                 }),
-                PageBody{ .page = s.page },
+                // Models has its own scrolling list; the other pages scroll here.
+                if (s.page == .models) ui.box(.{ .style = .{
+                    .width = .{ .grow = 1 },
+                    .height = .{ .grow = 1 },
+                    .padding = .{ .bottom = 20 },
+                } }, .{PageBody{ .page = s.page }}) else null,
+                if (s.page == .models) null else ScrollArea(PageBody){
+                    .key = "page",
+                    .content = .{ .page = s.page },
+                    .thumb = &page_thumb,
+                    .content_style = .{ .width = .{ .grow = 1 }, .padding = .{ .right = 10, .bottom = 20 } },
+                },
             }),
         }));
     }
@@ -2661,12 +3084,43 @@ const PageBody = struct {
 };
 
 fn note(text: []const u8) ui.Text.Element {
-    return ui.text(text, .{ .size = 13, .color = rgba(palette.muted), .wrap = .words });
+    return ui.text(text, .{ .size = fs(-2), .color = rgba(palette.muted), .wrap = .words });
 }
 
 fn heading(text: []const u8) ui.Text.Element {
-    return ui.text(text, .{ .size = 14, .weight = .semibold, .color = rgba(palette.text) });
+    return ui.text(text, .{ .size = fs(-1), .weight = .semibold, .color = rgba(palette.text) });
 }
+
+/// A plain bordered button for actions beside a primary one, such as
+/// Cancel. Gooey's secondary button puts text on a mid-gray fill, which
+/// is hard to read in both themes.
+const QuietButton = struct {
+    key: []const u8,
+    label: []const u8,
+    on_click: gooey.Handler,
+
+    pub fn render(self: QuietButton, cx: *Cx) void {
+        const key: gooey.Key = .{ .name = self.key };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{
+            .key = key,
+            .focusable = true,
+            .on_click = self.on_click,
+            .style = .{
+                // Same size as a medium Button: its padding less the border.
+                .padding = .symmetric(23, 9),
+                .border = .{ .width = 1, .color = rgba(palette.border) },
+                .background = if (hovered) rgba(palette.hover) else null,
+                .corner_radius = .all(active_theme.radius_md),
+                .alignment = .center,
+                .cursor = .pointer,
+            },
+            .a11y = .{ .role = .button, .label = self.label },
+        }, .{
+            ui.text(self.label, .{ .size = fs(0), .color = rgba(palette.text) }),
+        }));
+    }
+};
 
 const GeneralPage = struct {
     pub fn render(_: GeneralPage, cx: *Cx) void {
@@ -2678,6 +3132,13 @@ const GeneralPage = struct {
             ui.box(.{ .style = .{ .gap = 4 } }, .{
                 heading("Threads"),
                 note("Threads stay open until you quit Halo."),
+            }),
+            ui.box(.{ .style = .{ .gap = 4 } }, .{
+                heading("Shortcuts"),
+                note(if (builtin.os.tag == .macos)
+                    "Cmd+B shows or hides the sidebar. Cmd+N starts a new thread."
+                else
+                    "Ctrl+B shows or hides the sidebar. Ctrl+N starts a new thread."),
             }),
         }));
     }
@@ -2726,7 +3187,7 @@ const InstructionsPage = struct {
             },
             ui.box(.{ .style = .{ .direction = .row, .width = .{ .grow = 1 }, .alignment = .{ .main = .end } } }, .{
                 ui.text(count, .{
-                    .size = 12,
+                    .size = fs(-3),
                     .color = rgba(if (s.instructions.len > instruction_bytes_max) palette.danger else palette.muted),
                 }),
             }),
@@ -2781,16 +3242,30 @@ const SegmentOptions = struct {
                 .label = label,
                 .selected = index == self.control.selected,
                 .on_click = handler,
+                .width = segmentWidth(self.control.options.len),
             });
         }
     }
 };
+
+const segment_gap: f32 = 2;
+
+/// Every control is as wide as a three-option one, and its options share
+/// that width evenly, so the controls line up.
+fn segmentWidth(count: usize) f32 {
+    std.debug.assert(count > 0 and count <= 3);
+    const unit: f32 = @floatFromInt(fs(-2) * 5 + 8);
+    const total = unit * 3 + segment_gap * 2;
+    const n: f32 = @floatFromInt(count);
+    return (total - segment_gap * (n - 1)) / n;
+}
 
 const Segment = struct {
     index: u32,
     label: []const u8,
     selected: bool,
     on_click: gooey.Handler,
+    width: f32,
 
     pub fn render(self: Segment, cx: *Cx) void {
         const key: gooey.Key = .{ .index = self.index };
@@ -2799,7 +3274,9 @@ const Segment = struct {
             .key = key,
             .on_click = self.on_click,
             .style = .{
-                .padding = .symmetric(12, 6),
+                .width = .{ .fixed = self.width },
+                .padding = .symmetric(0, 6),
+                .alignment = .center,
                 .corner_radius = .all(6),
                 .background = if (self.selected) rgba(palette.sel) else if (hovered) rgba(palette.hover) else null,
                 .cursor = .pointer,
@@ -2807,7 +3284,7 @@ const Segment = struct {
             .a11y = .{ .role = .radio, .label = self.label, .checked = self.selected },
         }, .{
             ui.text(self.label, .{
-                .size = 13,
+                .size = fs(-2),
                 .color = rgba(if (self.selected) palette.text else palette.secondary),
             }),
         }));
@@ -2818,13 +3295,16 @@ const ModelsPage = struct {
     pub fn render(_: ModelsPage, cx: *Cx) void {
         const s = cx.state(State);
         cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .height = .{ .grow = 1 }, .gap = 10 } }, .{
-            note("The model new messages use. You can also change it below the composer. Effort applies to reasoning models (GPT 5 and later, and o-series). The list comes from your account."),
-            ui.box(.{ .key = .{ .name = "model-list" }, .style = .{
-                .width = .{ .grow = 1 },
-                .height = .{ .grow = 1 },
+            ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .padding = .{ .right = 10 } } }, .{
+                note("The model new messages use. You can also change it below the composer. Effort applies to reasoning models (GPT 5 and later, and o-series). The list comes from your account."),
+            }),
+            ScrollArea(ModelRows){
+                .key = "model-list",
+                .content = .{ .selected = s.modelIndex() },
+                .thumb = &models_thumb,
                 .gap = 4,
-                .scroll = .{ .y = true },
-            } }, .{ModelRows{ .selected = s.modelIndex() }}),
+                .content_style = .{ .width = .{ .grow = 1 }, .padding = .{ .right = 10 } },
+            },
         }));
     }
 };
@@ -2842,16 +3322,18 @@ const KeysPage = struct {
                         .label = "Sign in with ChatGPT",
                         .on_click = cx.on(State.startSignIn, .{}),
                     },
-                    .signing_in => Button{
+                    else => null,
+                },
+                switch (s.auth) {
+                    .signed_out => null,
+                    .signing_in => QuietButton{
                         .key = "cancel-sign-in",
                         .label = "Cancel",
-                        .variant = .secondary,
                         .on_click = cx.on(State.cancelSignIn, .{}),
                     },
-                    .signed_in => Button{
+                    .signed_in => QuietButton{
                         .key = "sign-out",
                         .label = "Sign out",
-                        .variant = .secondary,
                         .on_click = cx.on(State.signOut, .{}),
                     },
                 },
@@ -2864,30 +3346,32 @@ const KeysPage = struct {
             ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 8 } }, .{
                 heading("OpenAI API key"),
                 KeyStatus{},
-                ui.box(.{ .style = .{ .direction = .row, .width = .{ .grow = 1 }, .gap = 8, .alignment = .center_cross } }, .{
-                    TextInput{
-                        .key = "api-key",
-                        .placeholder = "sk-...",
-                        .bind = &s.key_draft,
-                        .width = null,
-                        .accessible_name = "OpenAI API key",
-                    },
+                // The key is masked as it is typed, and the field keeps the
+                // full width; the buttons sit on their own row.
+                WrapArea{
+                    .key = "api-key",
+                    .placeholder = "sk-...",
+                    .bind = &s.key_draft,
+                    .layout = &key_layout,
+                    .rows = 1,
+                    .masked = true,
+                    .accessible_name = "OpenAI API key",
+                },
+                ui.box(.{ .style = .{ .direction = .row, .gap = 8, .padding = .{ .top = 4 }, .alignment = .center_cross } }, .{
                     Button{
                         .key = "save-key",
                         .label = "Save",
-                        .disabled = s.key_draft.len == 0,
+                        .disabled = std.mem.trim(u8, s.key_draft, " \t\r\n").len == 0,
                         .on_click = cx.on(State.saveKey, .{}),
                     },
-                    if (s.key_state == .rejected and s.previous_key.len > 0) Button{
+                    if (s.key_state == .rejected and s.previous_key.len > 0) QuietButton{
                         .key = "undo-key",
                         .label = "Undo",
-                        .variant = .secondary,
                         .on_click = cx.on(State.undoKey, .{}),
                     } else null,
-                    if (settings.api_key.len > 0) Button{
+                    if (settings.api_key.len > 0) QuietButton{
                         .key = "clear-key",
                         .label = "Remove",
-                        .variant = .secondary,
                         .on_click = cx.on(State.clearKey, .{}),
                     } else null,
                 }),
@@ -2919,18 +3403,25 @@ const ChatGptStatus = struct {
     }
 };
 
+var key_hint_bytes: [64]u8 = undefined;
+
 const KeyStatus = struct {
     pub fn render(_: KeyStatus, cx: *Cx) void {
         const s = cx.state(State);
         if (s.auth == .signed_in) return cx.render(note("Halo uses your ChatGPT sign-in while you are signed in."));
         if (settings.api_key.len == 0) return cx.render(note("Paste a key from platform.openai.com. Halo keeps it until you quit."));
         switch (s.key_state) {
-            .rejected => cx.render(ui.text("OpenAI rejected this key.", .{ .size = 13, .color = rgba(palette.danger) })),
+            .rejected => cx.render(ui.text("OpenAI rejected this key.", .{ .size = fs(-2), .color = rgba(palette.danger) })),
             .checking => cx.render(note("Key saved. Checking it with OpenAI...")),
             .ok => cx.render(note("Key saved and working.")),
             .unchecked => cx.render(note("Key saved. Halo could not reach OpenAI to check it.")),
             .none => cx.render(note("A key is set for this session.")),
         }
+        // Only the end of the saved key is shown.
+        const key = settings.api_key.get() orelse return;
+        const tail = key[key.len - @min(key.len, 4) ..];
+        const hint = std.fmt.bufPrint(&key_hint_bytes, "Saved key ends in {s}", .{tail}) catch return;
+        cx.render(note(hint));
     }
 };
 
@@ -2943,8 +3434,9 @@ const SignInSteps = struct {
         const current = @backingInt(self.step);
         for (names, 0..) |name, index| {
             cx.render(ui.text(name, .{
-                .size = 13,
-                .weight = if (index == current) .medium else .regular,
+                .size = fs(-2),
+                // Segoe UI has no medium face, so the current step is semibold.
+                .weight = if (index == current) .semibold else .regular,
                 .color = rgba(if (index == current) palette.text else if (index < current) palette.secondary else palette.muted),
             }));
         }

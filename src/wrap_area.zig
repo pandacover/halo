@@ -16,6 +16,15 @@ const assert = std.debug.assert;
 pub const row_count_max = 512;
 const unbounded: f32 = 1_000_000;
 
+/// A masked box shows one bullet per character.
+const bullet = "\u{2022}";
+const bullet_count_max = 256;
+const bullets: [bullet.len * bullet_count_max]u8 = blk: {
+    var bytes: [bullet.len * bullet_count_max]u8 = undefined;
+    for (0..bullet_count_max) |index| @memcpy(bytes[index * bullet.len ..][0..bullet.len], bullet);
+    break :blk bytes;
+};
+
 const Row = struct { start: u32, end: u32 };
 
 /// Rows from the last build, read by the paint pass. One per text box.
@@ -25,7 +34,21 @@ pub const Layout = struct {
     row_count: u32 = 0,
     size: u16 = 14,
     line_height: f32 = 20,
+    ascender: f32 = 14,
+    descender: f32 = 4,
+    /// The width of one bullet when the box is masked, else 0.
+    bullet_width: f32 = 0,
     scrollbar_thumb: Color = Color.black,
+
+    fn baseline(self: *const Layout, top: f32) f32 {
+        return top + (self.line_height - (self.ascender + self.descender)) * 0.5 + self.ascender;
+    }
+
+    /// What the paint pass draws for `text`: the text, or bullets when masked.
+    fn shown(self: *const Layout, text: []const u8) []const u8 {
+        if (self.bullet_width == 0) return text;
+        return bullets[0 .. bullet.len * @min(text.len, bullet_count_max)];
+    }
 
     fn rowOf(self: *const Layout, index: u32) u32 {
         assert(self.row_count > 0);
@@ -47,6 +70,12 @@ pub const WrapArea = struct {
     padding: f32 = 8,
     border_width: f32 = 1,
     background: ?ui.ColorToken = null,
+    /// Text size. Defaults to the theme's base size, so it follows Font size.
+    size: ?u16 = null,
+    /// Shows bullets instead of the text, for secrets. The text cannot be
+    /// copied out, and screen readers are not given it.
+    masked: bool = false,
+    accessible_name: ?[]const u8 = null,
 
     const scrollbar_width: f32 = 6;
 
@@ -61,9 +90,11 @@ pub const WrapArea = struct {
         const focused = cx.focused(id);
         setView(engine, theme, id, self.placeholder);
 
+        // Font metrics are for the default face size; scale them to ours.
         const metrics = cx.fontMetrics();
-        const line_height = metrics.line_height;
-        const size: u16 = @intFromFloat(metrics.point_size);
+        const size: u16 = self.size orelse theme.font_size_base;
+        const scale = @as(f32, @floatFromInt(size)) / metrics.point_size;
+        const line_height = @round(metrics.line_height * scale);
         const inset = self.padding + self.border_width;
         const width = if (cx.bounds(id)) |b| @max(1, b.width - inset * 2 - WrapArea.scrollbar_width) else unbounded;
         if (cx.bounds(id) == null) cx.requestRenderAfter(0);
@@ -72,8 +103,11 @@ pub const WrapArea = struct {
         layout.engine = engine;
         layout.size = size;
         layout.line_height = line_height;
+        layout.ascender = metrics.ascender * scale;
+        layout.descender = metrics.descender * scale;
+        layout.bullet_width = if (self.masked) measure(cx, bullet, size) else 0;
         layout.scrollbar_thumb = theme.muted.withAlpha(0.4);
-        wrap(cx, layout, engine.text(), size, width);
+        wrap(cx, layout, engine.text(), width);
 
         const shown: u16 = if (self.rows_max) |max| @intCast(std.math.clamp(layout.row_count, self.rows, max)) else self.rows;
         const viewport_height = line_height * @as(f32, @floatFromInt(shown));
@@ -87,7 +121,7 @@ pub const WrapArea = struct {
             .focusable = true,
             .on_key = cx.on(AreaEngine.onKey, .{ .entity = handle }),
             .key_context = gooey.keymaps.context_area,
-            .actions = engineActions(cx, handle, engine.hasSelection()).slice(),
+            .actions = engineActions(cx, handle, engine.hasSelection() and !self.masked).slice(),
             .on_pointer_drag = cx.on(AreaEngine.onPointerDrag, .{ .entity = handle }),
             .style = .{
                 .width = .{ .grow = 1 },
@@ -103,8 +137,8 @@ pub const WrapArea = struct {
             },
             .a11y = .{
                 .role = .textarea,
-                .label = self.placeholder,
-                .value = if (engine.len > 0) engine.text() else null,
+                .label = self.accessible_name orelse self.placeholder,
+                .value = if (engine.len > 0 and !self.masked) engine.text() else null,
                 .selection = .{ .start = engine.selectionStart(), .end = engine.selectionEnd() },
             },
         }, .{
@@ -162,6 +196,17 @@ fn engineActions(cx: *Cx, handle: anytype, has_selection: bool) EngineActions {
     return result;
 }
 
+/// The width of `text` as the box shows it.
+fn span(cx: *Cx, layout: *const Layout, text: []const u8) f32 {
+    if (layout.bullet_width > 0) return layout.bullet_width * @as(f32, @floatFromInt(text.len));
+    return measure(cx, text, layout.size);
+}
+
+fn paintSpan(layout: *const Layout, painter: *ui.Painter, text: []const u8, style: ui.PaintText) f32 {
+    if (layout.bullet_width > 0) return layout.bullet_width * @as(f32, @floatFromInt(text.len));
+    return painter.measureText(text, style);
+}
+
 fn measure(cx: *Cx, text: []const u8, size: u16) f32 {
     if (text.len == 0) return 0;
     return cx.measureText(text, .{ .size = size }, unbounded).width;
@@ -169,18 +214,18 @@ fn measure(cx: *Cx, text: []const u8, size: u16) f32 {
 
 /// Splits each line into rows no wider than `width`, breaking after spaces.
 /// A word wider than the box is broken between characters.
-fn wrap(cx: *Cx, layout: *Layout, text: []const u8, size: u16, width: f32) void {
+fn wrap(cx: *Cx, layout: *Layout, text: []const u8, width: f32) void {
     layout.row_count = 0;
     var line_start: u32 = 0;
     while (true) {
         const line_end: u32 = if (std.mem.indexOfScalarPos(u8, text, line_start, '\n')) |n| @intCast(n) else @intCast(text.len);
-        wrapLine(cx, layout, text, line_start, line_end, size, width);
+        wrapLine(cx, layout, text, line_start, line_end, width);
         if (line_end == text.len) break;
         line_start = line_end + 1;
     }
 }
 
-fn wrapLine(cx: *Cx, layout: *Layout, text: []const u8, start: u32, end: u32, size: u16, width: f32) void {
+fn wrapLine(cx: *Cx, layout: *Layout, text: []const u8, start: u32, end: u32, width: f32) void {
     var row_start = start;
     var row_width: f32 = 0;
     var index = start;
@@ -189,9 +234,9 @@ fn wrapLine(cx: *Cx, layout: *Layout, text: []const u8, start: u32, end: u32, si
         var word_end = index;
         while (word_end < end and text[word_end] != ' ') word_end += 1;
         while (word_end < end and text[word_end] == ' ') word_end += 1;
-        const word_width = measure(cx, text[index..word_end], size);
+        const word_width = span(cx, layout, text[index..word_end]);
         const trimmed = std.mem.trimEnd(u8, text[index..word_end], " ");
-        const fits = row_width + measure(cx, trimmed, size) <= width;
+        const fits = row_width + span(cx, layout, trimmed) <= width;
         if (fits or (row_start == index and word_width <= width)) {
             row_width += word_width;
             index = word_end;
@@ -207,7 +252,7 @@ fn wrapLine(cx: *Cx, layout: *Layout, text: []const u8, start: u32, end: u32, si
         var cut = index;
         while (cut < word_end) {
             const next = cut + (std.unicode.utf8ByteSequenceLength(text[cut]) catch 1);
-            if (cut > index and measure(cx, text[index..next], size) > width) break;
+            if (cut > index and span(cx, layout, text[index..next]) > width) break;
             cut = @intCast(@min(next, word_end));
         }
         pushRow(layout, row_start, cut);
@@ -256,7 +301,7 @@ fn hit(cx: *Cx, layout: *const Layout, x: f32, y: f32) u32 {
     var left: f32 = 0;
     while (index < row.end) {
         const next: u32 = @intCast(@min(row.end, index + (std.unicode.utf8ByteSequenceLength(text[index]) catch 1)));
-        const right = measure(cx, text[row.start..next], layout.size);
+        const right = span(cx, layout, text[row.start..next]);
         if (x < (left + right) / 2) break;
         best = next;
         left = right;
@@ -317,12 +362,11 @@ fn resolvePointer(cx: *Cx, layout: *Layout, origin: struct { x: f32, y: f32 }, v
 fn paint(layout: *const Layout, painter: *ui.Painter) void {
     const engine = layout.engine;
     const bounds = painter.bounds;
-    const metrics = painter.fontMetrics();
     painter.pushClip(bounds);
     defer painter.popClip();
     const style = ui.PaintText{ .size = layout.size, .color = engine.view.text_color };
     if (engine.len == 0 and engine.preedit_len == 0) {
-        const baseline = metrics.calcBaseline(bounds.y, metrics.line_height);
+        const baseline = layout.baseline(bounds.y);
         _ = painter.textOnBaseline(engine.view.placeholder, bounds.x, baseline, .{ .size = layout.size, .color = engine.view.placeholder_color });
     } else {
         const text = engine.text();
@@ -336,14 +380,14 @@ fn paint(layout: *const Layout, painter: *ui.Painter) void {
                 const from = @max(engine.selectionStart(), row.start);
                 const to = @min(engine.selectionEnd(), row.end);
                 if (from < to or (from == to and engine.selectionEnd() > row.end and from == row.end)) {
-                    const x0 = painter.measureText(line[0 .. from - row.start], style);
-                    const x1 = painter.measureText(line[0 .. to - row.start], style);
+                    const x0 = paintSpan(layout, painter, line[0 .. from - row.start], style);
+                    const x1 = paintSpan(layout, painter, line[0 .. to - row.start], style);
                     const tail: f32 = if (engine.selectionEnd() > row.end) 4 else 0;
                     painter.fill(.{ .x = bounds.x + x0, .y = top, .width = x1 - x0 + tail, .height = layout.line_height }, engine.view.selection_color);
                 }
             }
-            const baseline = metrics.calcBaseline(top, layout.line_height);
-            _ = painter.textOnBaseline(line, bounds.x, baseline, style);
+            const baseline = layout.baseline(top);
+            _ = painter.textOnBaseline(layout.shown(line), bounds.x, baseline, style);
         }
     }
     if (engine.view.focused) paintCaret(layout, painter);
@@ -357,7 +401,7 @@ fn paintCaret(layout: *const Layout, painter: *ui.Painter) void {
     const row = layout.rows[row_index];
     const end = @max(row.start, @min(engine.cursor, row.end));
     const caret = ui.Rect{
-        .x = painter.bounds.x + painter.measureText(engine.text()[row.start..end], style),
+        .x = painter.bounds.x + paintSpan(layout, painter, engine.text()[row.start..end], style),
         .y = painter.bounds.y + @as(f32, @floatFromInt(row_index)) * layout.line_height - engine.scroll_y,
         .width = 1.5,
         .height = layout.line_height,
@@ -365,7 +409,7 @@ fn paintCaret(layout: *const Layout, painter: *ui.Painter) void {
     const preedit = engine.preeditText();
     if (preedit.len == 0 and engine.view.caret_visible) painter.fill(caret, engine.view.caret_color);
     if (preedit.len > 0) {
-        const baseline = painter.fontMetrics().calcBaseline(caret.y, layout.line_height);
+        const baseline = layout.baseline(caret.y);
         const w = painter.textOnBaseline(preedit, caret.x, baseline, .{ .size = layout.size, .color = engine.view.text_color });
         painter.fill(.{ .x = caret.x, .y = baseline + 2, .width = w, .height = 1 }, engine.view.preedit_underline_color);
     }

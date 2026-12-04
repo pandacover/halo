@@ -8,7 +8,7 @@ A small desktop AI chat app written in Zig. The UI uses [Gooey](https://github.c
 - Your messages sit in a bubble on the right; replies are plain text.
 - The composer grows with each line. Enter sends, Shift+Enter adds a line, and the stop icon cancels a reply.
 - A model and effort selector sits under the composer. Effort is sent only to o-series models.
-- Light and Dark themes, three font sizes, and a sidebar toggle in Settings.
+- Light and Dark themes, three font sizes, and a sidebar toggle in Settings. Ctrl+B (Cmd+B on macOS) shows or hides the sidebar, and Ctrl+N (Cmd+N) starts a new thread. While the sidebar is hidden, a narrow strip keeps New thread and Settings in reach.
 - Sign in with ChatGPT to use your ChatGPT plan, or paste an OpenAI API key.
 
 ## Requirements
