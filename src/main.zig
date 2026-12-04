@@ -35,6 +35,7 @@ const selector_width: f32 = 440;
 const selector_height: f32 = 300;
 
 const host_id_file = "chatgpt-host-id";
+const instructions_file = "instructions.txt";
 const client_id_file = "chatgpt-client-id";
 const creds_file = "chatgpt-auth.json";
 
@@ -240,7 +241,51 @@ const Entry = struct {
     role: Role,
     start: u32,
     len: u32,
+    /// Files sent with a user message, as a range of the thread's attachments.
+    attach_start: u16 = 0,
+    attach_count: u8 = 0,
 };
+
+const attach_pending_max = 8;
+const attach_thread_max = 48;
+const path_bytes_max = 512;
+const image_bytes_max = 20 * 1024 * 1024;
+const text_file_bytes_max = 256 * 1024;
+const instruction_bytes_max = 4000;
+
+/// A file picked from the plus menu. Halo keeps its path and reads it each
+/// time the message is sent.
+const Attachment = struct {
+    kind: enum(u8) { image, file },
+    path_bytes: [path_bytes_max]u8 = undefined,
+    path_len: u16 = 0,
+
+    fn of(kind: @FieldType(Attachment, "kind"), value: []const u8) ?Attachment {
+        if (value.len > path_bytes_max) return null;
+        var attachment: Attachment = .{ .kind = kind };
+        @memcpy(attachment.path_bytes[0..value.len], value);
+        attachment.path_len = @intCast(value.len);
+        return attachment;
+    }
+
+    fn path(self: *const Attachment) []const u8 {
+        return self.path_bytes[0..self.path_len];
+    }
+
+    fn name(self: *const Attachment) []const u8 {
+        return std.fs.path.basename(self.path());
+    }
+};
+
+fn imageType(file_path: []const u8) ?[]const u8 {
+    const ext = std.fs.path.extension(file_path);
+    const types = [_]struct { []const u8, []const u8 }{
+        .{ ".png", "image/png" }, .{ ".jpg", "image/jpeg" },  .{ ".jpeg", "image/jpeg" },
+        .{ ".gif", "image/gif" }, .{ ".webp", "image/webp" },
+    };
+    for (types) |entry| if (std.ascii.eqlIgnoreCase(ext, entry[0])) return entry[1];
+    return null;
+}
 
 /// One thread's messages. Threads live outside `State` because the reply job
 /// reads them. The job only reads entries before its own reply, and the main
@@ -306,6 +351,38 @@ const Thread = struct {
     /// The unsent composer text, kept while another thread is open.
     draft_bytes: [draft_bytes_max]u8 = undefined,
     draft_len: u32 = 0,
+    /// Files sent in this thread. Entries point into this list.
+    attachments: [attach_thread_max]Attachment = undefined,
+    attachment_count: u16 = 0,
+    /// This thread's own instruction, from the plus menu.
+    instruction_bytes: [instruction_bytes_max]u8 = undefined,
+    instruction_len: u16 = 0,
+    /// The system message for the running reply: Halo's prompt, then the
+    /// global instructions, then this thread's. Written before the reply
+    /// starts and only read by it, like the conversation.
+    prompt_bytes: [system_prompt.len + 2 * instruction_bytes_max + 128]u8 = undefined,
+    prompt_len: u32 = 0,
+
+    fn instruction(self: *const Thread) []const u8 {
+        return self.instruction_bytes[0..self.instruction_len];
+    }
+
+    fn prompt(self: *const Thread) []const u8 {
+        return self.prompt_bytes[0..self.prompt_len];
+    }
+
+    fn buildPrompt(self: *Thread, global: []const u8) void {
+        var w: std.Io.Writer = .fixed(&self.prompt_bytes);
+        w.writeAll(system_prompt) catch unreachable;
+        const kept = global[0..@min(global.len, instruction_bytes_max)];
+        if (kept.len > 0) w.print("\n\nThe user's instructions for every thread:\n{s}", .{kept}) catch unreachable;
+        if (self.instruction_len > 0) w.print("\n\nThe user's instructions for this thread:\n{s}", .{self.instruction()}) catch unreachable;
+        self.prompt_len = @intCast(w.end);
+    }
+
+    fn entryAttachments(self: *const Thread, entry: Entry) []const Attachment {
+        return self.attachments[entry.attach_start..][0..entry.attach_count];
+    }
 
     fn busy(self: *const Thread) bool {
         return self.reply != null and !self.stopping;
@@ -377,6 +454,7 @@ var settings: struct {
 } = .{};
 
 var main_io: ?std.Io = null;
+var loaded_instructions: [instruction_bytes_max]u8 = undefined;
 
 /// One HTTP client for every reply, so replies reuse an open connection
 /// instead of paying for a new secure handshake each time. `std.http.Client`
@@ -563,9 +641,18 @@ pub const Reply = struct {
         const conversation = &threads[input.thread].conversation;
         var messages: std.ArrayList(zigai.chat.Message) = .empty;
         defer messages.deinit(gpa);
-        try messages.append(gpa, .system(system_prompt));
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const thread = &threads[input.thread];
+        try messages.append(gpa, .system(thread.prompt()));
         for (conversation.entries[0..input.count]) |entry| {
             const content = conversation.text(entry);
+            if (entry.role == .user and entry.attach_count > 0) {
+                const parts = try attachParts(arena, io, content, thread.entryAttachments(entry));
+                try messages.append(gpa, .{ .role = .user, .content = .{ .parts = parts } });
+                continue;
+            }
             try messages.append(gpa, switch (entry.role) {
                 .user => .user(content),
                 .assistant => .assistant(content),
@@ -592,6 +679,44 @@ pub const Reply = struct {
                 rest = rest[n..];
             }
         }
+    }
+
+    /// The message text, then each file: images as data URLs, text files
+    /// inline. A file that is gone or not text is named so the model knows.
+    fn attachParts(arena: std.mem.Allocator, io: std.Io, text: []const u8, attachments: []const Attachment) ![]zigai.chat.ContentPart {
+        const parts = try arena.alloc(zigai.chat.ContentPart, attachments.len + 1);
+        parts[0] = .{ .text = text };
+        const cwd = std.Io.Dir.cwd();
+        for (attachments, parts[1..]) |*attachment, *part| {
+            const name = attachment.name();
+            switch (attachment.kind) {
+                .image => {
+                    const data = cwd.readFileAlloc(io, attachment.path(), arena, .limited(image_bytes_max)) catch {
+                        part.* = .{ .text = try std.fmt.allocPrint(arena, "[Image {s} could not be read.]", .{name}) };
+                        continue;
+                    };
+                    const mime = imageType(attachment.path()) orelse "image/png";
+                    const encoder = std.base64.standard.Encoder;
+                    const prefix = try std.fmt.allocPrint(arena, "data:{s};base64,", .{mime});
+                    const url = try arena.alloc(u8, prefix.len + encoder.calcSize(data.len));
+                    @memcpy(url[0..prefix.len], prefix);
+                    _ = encoder.encode(url[prefix.len..], data);
+                    part.* = .{ .image_url = .{ .url = url } };
+                },
+                .file => {
+                    const data = cwd.readFileAlloc(io, attachment.path(), arena, .limited(text_file_bytes_max)) catch |err| {
+                        const why = if (err == error.StreamTooLong) "is too large to send" else "could not be read";
+                        part.* = .{ .text = try std.fmt.allocPrint(arena, "[File {s} {s}.]", .{ name, why }) };
+                        continue;
+                    };
+                    part.* = .{ .text = if (std.unicode.utf8ValidateSlice(data))
+                        try std.fmt.allocPrint(arena, "File {s}:\n```\n{s}\n```", .{ name, data })
+                    else
+                        try std.fmt.allocPrint(arena, "[File {s} is not a text file, so Halo could not send it.]", .{name}) };
+                },
+            }
+        }
+        return parts;
     }
 
     /// Reports dead ChatGPT tokens as `SignInExpired` so the app can sign out.
@@ -782,7 +907,7 @@ fn openBrowser(gpa: std.mem.Allocator, io: std.Io, url: []const u8) !void {
 
 const ThemeMode = enum(u32) { system, light, dark };
 const FontSize = enum(u32) { small, medium, large };
-const Page = enum(u32) { general, appearance, models, api_keys, about };
+const Page = enum(u32) { general, appearance, instructions, models, api_keys, about };
 const Auth = enum { signed_out, signing_in, signed_in };
 
 pub const State = struct {
@@ -821,6 +946,16 @@ pub const State = struct {
     status_bytes: [160]u8 = undefined,
     status_len: u32 = 0,
 
+    /// Global instructions, edited in Settings and saved to the data folder.
+    instructions: []const u8 = "",
+    /// The thread instruction being edited in its modal.
+    instruction_draft: []const u8 = "",
+    instruction_open: bool = false,
+    plus_open: bool = false,
+    /// Files picked for the next message, shown above the composer.
+    pending: [attach_pending_max]Attachment = undefined,
+    pending_count: u32 = 0,
+
     pub fn onInit(self: *State, init: gooey.Init, effects: *Effects) void {
         main_io = init.io;
         http = .init(std.heap.smp_allocator, init.io);
@@ -832,6 +967,7 @@ pub const State = struct {
         if (init.environ.get("HALO_MODEL")) |id| self.model = .of(&Model.of(id));
         setDataPath(init.environ);
         self.loadAccount(init.io);
+        self.loadInstructions(init.io);
         threads[0] = .{};
         thread_count = 1;
         self.applyTheme(effects);
@@ -895,6 +1031,25 @@ pub const State = struct {
         self.email.set(creds.email orelse "");
     }
 
+    fn loadInstructions(self: *State, io: std.Io) void {
+        var dir = openDataDir(io) catch return;
+        defer dir.close(io);
+        self.instructions = dir.readFile(io, instructions_file, &loaded_instructions) catch return;
+    }
+
+    fn saveInstructions(self: *State) void {
+        const io = main_io orelse return;
+        var dir = openDataDir(io) catch return;
+        defer dir.close(io);
+        const value = std.mem.trim(u8, self.instructions, " \t\r\n");
+        if (value.len == 0) {
+            dir.deleteFile(io, instructions_file) catch {};
+            return;
+        }
+        dir.writeFile(io, .{ .sub_path = instructions_file, .data = value[0..@min(value.len, instruction_bytes_max)] }) catch
+            self.setStatus("Halo could not save your instructions.", .{});
+    }
+
     fn canSend(self: *const State) bool {
         return self.auth == .signed_in or settings.api_key.len > 0;
     }
@@ -944,18 +1099,24 @@ pub const State = struct {
         const thread = &threads[self.active];
         if (thread.reply != null) return;
         const text = std.mem.trim(u8, self.draft, " \t\r\n");
-        if (text.len == 0) return;
+        if (text.len == 0 and self.pending_count == 0) return;
         if (!self.canSend()) {
             return self.setStatus("Sign in with ChatGPT or add an API key in Settings to start chatting.", .{});
         }
         const conversation = &thread.conversation;
-        if (!conversation.hasRoom(text.len)) {
+        if (!conversation.hasRoom(text.len) or thread.attachment_count + self.pending_count > attach_thread_max) {
             return self.setStatus("This thread is full. Start a new one.", .{});
         }
 
         // Optimistic: the message shows and the composer clears right away.
-        if (conversation.count == 0) thread.setTitle(text);
+        if (conversation.count == 0) thread.setTitle(if (text.len > 0) text else self.pending[0].name());
         conversation.push(.user, text);
+        const entry = &conversation.entries[conversation.count - 1];
+        entry.attach_start = thread.attachment_count;
+        entry.attach_count = @intCast(self.pending_count);
+        @memcpy(thread.attachments[thread.attachment_count..][0..self.pending_count], self.pending[0..self.pending_count]);
+        thread.attachment_count += @intCast(self.pending_count);
+        self.pending_count = 0;
         self.draft = "";
         thread.draft_len = 0;
         self.status_len = 0;
@@ -979,6 +1140,7 @@ pub const State = struct {
         std.debug.assert(conversation.count > 0);
         std.debug.assert(conversation.entries[conversation.count - 1].role == .user);
         const sent = conversation.count;
+        thread.buildPrompt(self.instructions);
         conversation.push(.assistant, "");
         thread.failed = false;
         thread.stopping = false;
@@ -1102,10 +1264,106 @@ pub const State = struct {
 
     pub fn closeSettings(self: *State) void {
         self.settings_open = false;
+        if (self.page == .instructions) self.saveInstructions();
     }
 
     pub fn openPage(self: *State, page: u32) void {
+        if (self.page == .instructions) self.saveInstructions();
         self.page = @fromBackingInt(@intCast(page));
+    }
+
+    // ---- plus menu, attachments and thread instructions
+
+    pub fn togglePlus(self: *State) void {
+        self.plus_open = !self.plus_open;
+        self.selector_open = false;
+    }
+
+    pub fn closePlus(self: *State) void {
+        self.plus_open = false;
+    }
+
+    pub fn addImages(self: *State, effects: *Effects) void {
+        self.pickFiles(effects, effects.handler(State.onImagesPicked));
+    }
+
+    pub fn addFiles(self: *State, effects: *Effects) void {
+        self.pickFiles(effects, effects.handler(State.onFilesPicked));
+    }
+
+    fn pickFiles(self: *State, effects: *Effects, on_complete: gooey.Handler) void {
+        self.plus_open = false;
+        effects.stopPropagation();
+        if (self.pending_count == attach_pending_max) {
+            return self.setStatus("You can add up to {d} files to one message.", .{attach_pending_max});
+        }
+        effects.openFileDialog(.{
+            .kind = .{ .open = .{ .files = true, .directories = false, .multiple = true } },
+            .on_complete = on_complete,
+        }) catch self.setStatus("A file dialog is already open.", .{});
+    }
+
+    pub fn onImagesPicked(self: *State, effects: *Effects) void {
+        self.addPicked(effects, .image);
+    }
+
+    pub fn onFilesPicked(self: *State, effects: *Effects) void {
+        self.addPicked(effects, .file);
+    }
+
+    fn addPicked(self: *State, effects: *Effects, kind: @FieldType(Attachment, "kind")) void {
+        const completion = effects.completionEvent() orelse return;
+        const paths = switch (completion.outcome) {
+            .file_selected => |paths| paths,
+            .cancelled => return,
+            .failed => return self.setStatus("The file dialog failed.", .{}),
+        };
+        var skipped: u32 = 0;
+        var it = paths.iterator();
+        while (it.next()) |file_path| {
+            // Images the model cannot take are sent as files instead.
+            const actual = if (kind == .image and imageType(file_path) == null) .file else kind;
+            if (actual != kind) skipped += 1;
+            if (self.pending_count == attach_pending_max) {
+                self.setStatus("You can add up to {d} files to one message.", .{attach_pending_max});
+                break;
+            }
+            const attachment = Attachment.of(actual, file_path) orelse continue;
+            self.pending[self.pending_count] = attachment;
+            self.pending_count += 1;
+        }
+        if (skipped > 0) self.setStatus("Only PNG, JPEG, GIF and WebP go as images. Other files are added as files.", .{});
+        focusComposer(effects);
+    }
+
+    pub fn removePending(self: *State, index: u32, effects: *Effects) void {
+        if (index >= self.pending_count) return;
+        std.mem.copyForwards(Attachment, self.pending[index .. self.pending_count - 1], self.pending[index + 1 .. self.pending_count]);
+        self.pending_count -= 1;
+        effects.stopPropagation();
+    }
+
+    pub fn openInstruction(self: *State, effects: *Effects) void {
+        self.plus_open = false;
+        self.instruction_open = true;
+        self.instruction_draft = threads[self.active].instruction();
+        effects.stopPropagation();
+    }
+
+    pub fn saveInstruction(self: *State, effects: *Effects) void {
+        const thread = &threads[self.active];
+        const value = std.mem.trim(u8, self.instruction_draft, " \t\r\n");
+        var end = @min(value.len, instruction_bytes_max);
+        while (end < value.len and end > 0 and (value[end] & 0xc0) == 0x80) end -= 1;
+        @memcpy(thread.instruction_bytes[0..end], value[0..end]);
+        thread.instruction_len = @intCast(end);
+        self.instruction_open = false;
+        focusComposer(effects);
+    }
+
+    pub fn closeInstruction(self: *State, effects: *Effects) void {
+        self.instruction_open = false;
+        focusComposer(effects);
     }
 
     pub fn setThemeMode(self: *State, mode: u32, effects: *Effects) void {
@@ -1295,7 +1553,7 @@ pub const App = gooey.App(State, render, .{
     .jobs = &.{ Reply, SignIn, Warm, KeyCheck, ModelList },
     .on_init = State.onInit,
     .keymap = gooey.keymaps.text_default ++ &[_]gooey.keymaps.Binding{
-        .{ .keys = "enter", .action = ui.action(Send), .key_context = gooey.keymaps.context_area },
+        .{ .keys = "enter", .action = ui.action(Send), .key_context = composer_context },
         .{
             .keys = "shift-enter",
             .action = ui.action(TextCommand),
@@ -1335,6 +1593,14 @@ const icon_enter: Icon = .{ .svg = Lucide.corner_down_left, .tone = .secondary }
 const icon_stop: Icon = .{ .svg = Lucide.square, .tone = .danger, .filled = true };
 const icon_chevron: Icon = .{ .svg = Lucide.chevron_down, .tone = .muted };
 const icon_close: Icon = .{ .svg = Lucide.x, .tone = .secondary };
+const icon_add: Icon = .{ .svg = Lucide.plus, .tone = .secondary };
+const icon_image: Icon = .{ .svg = Lucide.image, .tone = .secondary };
+const icon_clip: Icon = .{ .svg = Lucide.paperclip, .tone = .secondary };
+const icon_note: Icon = .{ .svg = Lucide.scroll_text, .tone = .secondary };
+const icon_note_muted: Icon = .{ .svg = Lucide.scroll_text, .tone = .muted };
+const icon_image_muted: Icon = .{ .svg = Lucide.image, .tone = .muted };
+const icon_file_muted: Icon = .{ .svg = Lucide.file_text, .tone = .muted };
+const icon_remove: Icon = .{ .svg = Lucide.x, .tone = .muted };
 
 fn iconBox(icon: *const Icon, size: f32) ui.Paint(Icon) {
     return ui.paint(Icon, icon, Icon.paint, .{
@@ -1379,6 +1645,7 @@ pub fn render(cx: *Cx) void {
         ui.when(s.sidebar_shown, sidebar),
         ChatView{},
         SettingsModal{},
+        InstructionModal{},
     }));
 }
 
@@ -1756,41 +2023,314 @@ const Composer = struct {
         } }, .{
             ui.box(.{
                 .actions = &.{.{ .action = ui.action(Send), .handler = cx.on(State.send, .{}) }},
+                .key_context = composer_context,
                 .style = .{
-                    .direction = .row,
                     .width = .{ .grow = 1 },
                     .padding = .all(6),
                     .gap = 4,
-                    .alignment = .{ .cross = .end },
                     .background = rgba(palette.surface),
                     .border = .{ .width = 1, .color = rgba(palette.border) },
                     .corner_radius = .all(12),
                 },
             }, .{
-                ComposerProbe{},
-                TextArea{
-                    .key = "composer",
-                    .placeholder = "Message Halo",
-                    .bind = &s.draft,
-                    .width = null,
-                    .rows = lines,
-                    .padding = 6,
-                    .border_width = 0,
-                },
-                if (busy) IconButton{
-                    .key = "stop",
-                    .icon = &icon_stop,
-                    .on_click = cx.on(State.stop, .{}),
-                    .label = "Stop",
-                    .size = 16,
-                } else IconButton{
-                    .key = "send",
-                    .icon = &icon_enter,
-                    .on_click = cx.on(State.send, .{}),
-                    .label = "Send",
+                if (s.pending_count > 0) PendingRow{} else null,
+                ui.box(.{ .style = .{
+                    .direction = .row,
+                    .width = .{ .grow = 1 },
+                    .gap = 4,
+                    .alignment = .{ .cross = .end },
+                } }, .{ComposerInput{ .busy = busy, .lines = lines }}),
+            }),
+            ui.box(.{ .style = .{
+                .direction = .row,
+                .gap = 4,
+                .alignment = .center_cross,
+            } }, .{
+                PlusButton{},
+                ModelSelector{},
+                if (threads[s.active].instruction_len > 0) InstructionChip{} else null,
+            }),
+        }));
+    }
+};
+
+const composer_context = ui.KeyContext.named("Composer");
+
+const ComposerInput = struct {
+    busy: bool,
+    lines: u16,
+
+    pub fn render(self: ComposerInput, cx: *Cx) void {
+        const s = cx.state(State);
+        const busy = self.busy;
+        const lines = self.lines;
+        cx.render(ui.box(.{ .style = .{
+            .direction = .row,
+            .width = .{ .grow = 1 },
+            .gap = 4,
+            .alignment = .{ .cross = .end },
+        } }, .{
+            ComposerProbe{},
+            TextArea{
+                .key = "composer",
+                .placeholder = "Message Halo",
+                .bind = &s.draft,
+                .width = null,
+                .rows = lines,
+                .padding = 6,
+                .border_width = 0,
+            },
+            if (busy) IconButton{
+                .key = "stop",
+                .icon = &icon_stop,
+                .on_click = cx.on(State.stop, .{}),
+                .label = "Stop",
+                .size = 16,
+            } else IconButton{
+                .key = "send",
+                .icon = &icon_enter,
+                .on_click = cx.on(State.send, .{}),
+                .label = "Send",
+            },
+        }));
+    }
+};
+
+/// Files picked for the next message, each with a way to take it off.
+const PendingRow = struct {
+    pub fn render(_: PendingRow, cx: *Cx) void {
+        const s = cx.state(State);
+        cx.render(ui.box(.{ .style = .{
+            .direction = .row,
+            .width = .{ .grow = 1 },
+            .padding = .{ .left = 4, .right = 4, .top = 2 },
+            .gap = 6,
+            .wrap = true,
+        } }, .{PendingChips{ .count = s.pending_count }}));
+    }
+};
+
+const PendingChips = struct {
+    count: u32,
+
+    pub fn render(self: PendingChips, cx: *Cx) void {
+        const s = cx.state(State);
+        for (s.pending[0..self.count], 0..) |*attachment, index| {
+            cx.render(FileChip{ .index = @intCast(index), .attachment = attachment, .removable = true });
+        }
+    }
+};
+
+const FileChip = struct {
+    index: u32,
+    attachment: *const Attachment,
+    removable: bool,
+
+    pub fn render(self: FileChip, cx: *Cx) void {
+        cx.render(ui.box(.{ .key = .{ .index = self.index }, .style = .{
+            .direction = .row,
+            .padding = .{ .left = 8, .right = if (self.removable) 2 else 8, .top = 3, .bottom = 3 },
+            .gap = 6,
+            .alignment = .center_cross,
+            .corner_radius = .all(8),
+            .border = .{ .width = 1, .color = rgba(palette.border) },
+            .background = rgba(palette.bg),
+        } }, .{
+            iconBox(if (self.attachment.kind == .image) &icon_image_muted else &icon_file_muted, 14),
+            ui.text(self.attachment.name(), .{ .size = 13, .color = rgba(palette.secondary) }),
+            if (self.removable) IconButton{
+                .key = "remove",
+                .icon = &icon_remove,
+                .on_click = cx.on(State.removePending, .{ .arg = self.index }),
+                .label = "Remove file",
+                .size = 14,
+            } else null,
+        }));
+    }
+};
+
+const plus_menu_height: f32 = 124;
+
+/// The plus button under the composer and its menu, which opens upward.
+const PlusButton = struct {
+    pub fn render(_: PlusButton, cx: *Cx) void {
+        const s = cx.state(State);
+        const key: gooey.Key = .{ .name = "plus" };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{
+            .key = key,
+            .on_click = cx.on(State.togglePlus, .{}),
+            .on_click_outside = if (s.plus_open) cx.on(State.closePlus, .{}) else null,
+            .style = .{
+                .width = .{ .fixed = 28 },
+                .height = .{ .fixed = 28 },
+                .alignment = .center,
+                .corner_radius = .all(6),
+                .background = if (hovered or s.plus_open) rgba(palette.hover) else null,
+                .cursor = .pointer,
+            },
+            .a11y = .{ .role = .button, .label = "Add", .expanded = s.plus_open, .has_popup = true },
+        }, .{
+            iconBox(&icon_add, 18),
+            if (s.plus_open) PlusMenu{} else null,
+        }));
+    }
+};
+
+const PlusMenu = struct {
+    pub fn render(_: PlusMenu, cx: *Cx) void {
+        cx.render(ui.box(.{
+            .key = .{ .name = "plus-menu" },
+            .layer = .{
+                .kind = .popover,
+                .anchor = .{ .parent = .{ .y = -(plus_menu_height + 8) } },
+                .clip = .escape,
+            },
+            .on_click = cx.on(State.keepOpen, .{}),
+            .style = .{
+                .width = .{ .fixed = 200 },
+                .height = .{ .fixed = plus_menu_height },
+                .padding = .all(6),
+                .gap = 4,
+                .background = rgba(palette.bg),
+                .border = .{ .width = 1, .color = rgba(palette.border) },
+                .corner_radius = .all(10),
+                .shadow = .{ .blur = 24, .offset_y = 8 },
+            },
+        }, .{
+            MenuRow{ .index = 0, .icon = &icon_image, .label = "Add Images", .on_click = cx.on(State.addImages, .{}) },
+            MenuRow{ .index = 1, .icon = &icon_clip, .label = "Add Files", .on_click = cx.on(State.addFiles, .{}) },
+            MenuRow{ .index = 2, .icon = &icon_note, .label = "Add Instruction", .on_click = cx.on(State.openInstruction, .{}) },
+        }));
+    }
+};
+
+const MenuRow = struct {
+    index: u32,
+    icon: *const Icon,
+    label: []const u8,
+    on_click: gooey.Handler,
+
+    pub fn render(self: MenuRow, cx: *Cx) void {
+        const key: gooey.Key = .{ .index = self.index };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{
+            .key = key,
+            .on_click = self.on_click,
+            .style = .{
+                .direction = .row,
+                .width = .{ .grow = 1 },
+                .padding = .symmetric(8, 7),
+                .gap = 10,
+                .alignment = .center_cross,
+                .corner_radius = .all(6),
+                .background = if (hovered) rgba(palette.hover) else null,
+                .cursor = .pointer,
+            },
+            .a11y = .{ .role = .menuitem, .label = self.label },
+        }, .{
+            iconBox(self.icon, 16),
+            ui.text(self.label, .{ .size = 13, .color = rgba(if (hovered) palette.text else palette.secondary) }),
+        }));
+    }
+};
+
+/// Shows that this thread has its own instruction. Click to edit it.
+const InstructionChip = struct {
+    pub fn render(_: InstructionChip, cx: *Cx) void {
+        const key: gooey.Key = .{ .name = "instruction-chip" };
+        const hovered = cx.hovered(cx.id(key));
+        cx.render(ui.box(.{
+            .key = key,
+            .on_click = cx.on(State.openInstruction, .{}),
+            .style = .{
+                .direction = .row,
+                .padding = .symmetric(8, 4),
+                .gap = 6,
+                .alignment = .center_cross,
+                .corner_radius = .all(6),
+                .background = if (hovered) rgba(palette.hover) else null,
+                .cursor = .pointer,
+            },
+            .a11y = .{ .role = .button, .label = "Edit this thread's instruction" },
+        }, .{
+            iconBox(&icon_note_muted, 14),
+            ui.text("Instruction", .{ .size = 13, .color = rgba(palette.muted) }),
+        }));
+    }
+};
+
+const InstructionModal = struct {
+    pub fn render(_: InstructionModal, cx: *Cx) void {
+        const s = cx.state(State);
+        cx.render(Modal(InstructionPanel){
+            .key = "instruction",
+            .open = s.instruction_open,
+            .child = .{},
+            .on_close = cx.on(State.closeInstruction, .{}),
+            .backdrop = Color.rgba(0, 0, 0, 0.45),
+            .content_max_width = 520,
+            .content_padding = 0,
+            .content_background = palette.bg,
+            .content_corner_radius = 14,
+            .accessible_name = "Thread instruction",
+        });
+    }
+};
+
+const InstructionPanel = struct {
+    pub fn render(_: InstructionPanel, cx: *Cx) void {
+        const s = cx.state(State);
+        cx.render(ui.box(.{ .style = .{
+            .width = .{ .fixed = 520 },
+            .padding = .symmetric(22, 20),
+            .gap = 6,
+            .border = .{ .width = 1, .color = rgba(palette.border) },
+            .corner_radius = .all(14),
+        } }, .{
+            ui.box(.{ .style = .{
+                .direction = .row,
+                .width = .{ .grow = 1 },
+                .alignment = .{ .main = .space_between, .cross = .center },
+            } }, .{
+                ui.text("Thread instruction", .{ .size = 16, .weight = .semibold, .color = rgba(palette.text) }),
+                IconButton{
+                    .key = "close",
+                    .icon = &icon_close,
+                    .on_click = cx.on(State.closeInstruction, .{}),
+                    .label = "Close",
                 },
             }),
-            ModelSelector{},
+            note("Applies to this thread only. Added after your global instructions in Settings."),
+            ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .padding = .{ .top = 10 } } }, .{
+                TextArea{
+                    .key = "thread-instruction",
+                    .placeholder = "For example: You are helping me learn Zig. Explain each idea with a tiny example.",
+                    .bind = &s.instruction_draft,
+                    .width = null,
+                    .rows = 6,
+                    .padding = 10,
+                },
+            }),
+            ui.box(.{ .style = .{
+                .direction = .row,
+                .width = .{ .grow = 1 },
+                .padding = .{ .top = 14 },
+                .gap = 8,
+                .alignment = .{ .main = .end },
+            } }, .{
+                Button{
+                    .key = "cancel",
+                    .label = "Cancel",
+                    .variant = .secondary,
+                    .on_click = cx.on(State.closeInstruction, .{}),
+                },
+                Button{
+                    .key = "save",
+                    .label = "Save",
+                    .on_click = cx.on(State.saveInstruction, .{}),
+                },
+            }),
         }));
     }
 };
@@ -1964,6 +2504,7 @@ const SettingsModal = struct {
 const pages = [_]struct { page: Page, name: []const u8 }{
     .{ .page = .general, .name = "General" },
     .{ .page = .appearance, .name = "Appearance" },
+    .{ .page = .instructions, .name = "Instructions" },
     .{ .page = .models, .name = "Models" },
     .{ .page = .api_keys, .name = "API keys" },
     .{ .page = .about, .name = "About" },
@@ -2048,6 +2589,7 @@ const PageBody = struct {
         switch (self.page) {
             .general => cx.render(GeneralPage{}),
             .appearance => cx.render(AppearancePage{}),
+            .instructions => cx.render(InstructionsPage{}),
             .models => cx.render(ModelsPage{}),
             .api_keys => cx.render(KeysPage{}),
             .about => cx.render(AboutPage{}),
@@ -2100,6 +2642,31 @@ const AppearancePage = struct {
                 .selected = if (s.sidebar_shown) 0 else 1,
                 .method = .sidebar,
             } },
+        }));
+    }
+};
+
+const InstructionsPage = struct {
+    pub fn render(_: InstructionsPage, cx: *Cx) void {
+        const s = cx.state(State);
+        var count_buf: [32]u8 = undefined;
+        const count = std.fmt.bufPrint(&count_buf, "{d} / {d}", .{ s.instructions.len, instruction_bytes_max }) catch "";
+        cx.render(ui.box(.{ .style = .{ .width = .{ .grow = 1 }, .gap = 10 } }, .{
+            note("Halo follows these in every thread. A thread's own instruction is added after them."),
+            TextArea{
+                .key = "instructions",
+                .placeholder = "For example: Answer in plain, simple English. Keep replies short unless I ask for detail.",
+                .bind = &s.instructions,
+                .width = null,
+                .rows = 10,
+                .padding = 10,
+            },
+            ui.box(.{ .style = .{ .direction = .row, .width = .{ .grow = 1 }, .alignment = .{ .main = .end } } }, .{
+                ui.text(count, .{
+                    .size = 12,
+                    .color = rgba(if (s.instructions.len > instruction_bytes_max) palette.danger else palette.muted),
+                }),
+            }),
         }));
     }
 };
